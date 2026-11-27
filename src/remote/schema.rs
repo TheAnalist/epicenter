@@ -753,8 +753,14 @@ impl RemoteFile {
     }
 
     pub fn is_executable(&self) -> bool {
-        let path_name = self.path.rsplit('/').next().unwrap_or(&self.path);
-        let dest_name = self.dest.rsplit('/').next().unwrap_or(&self.dest);
+        // `validate_rel` treats both separators as separators on every
+        // platform (a Windows-produced manifest can contain `\`), so classify
+        // the canonical form too. Otherwise `build\demo\out\tool` would not
+        // match the `build/` rule on Unix.
+        let path = self.path.replace('\\', "/");
+        let dest = self.dest.replace('\\', "/");
+        let path_name = path.rsplit('/').next().unwrap_or(&path);
+        let dest_name = dest.rsplit('/').next().unwrap_or(&dest);
         let has_extension = |name: &str| name.rsplit_once('.').is_some();
         let executable_extension = |name: &str| {
             name.rsplit_once('.').is_some_and(|(_, extension)| {
@@ -773,7 +779,7 @@ impl RemoteFile {
             return true;
         }
         // A libraries reader must not install anything into the build tree.
-        if self.dest == "build" || self.dest.starts_with("build/") {
+        if dest == "build" || dest.starts_with("build/") {
             return true;
         }
         executable_extension(path_name) || executable_extension(dest_name)

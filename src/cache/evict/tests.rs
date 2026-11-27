@@ -859,6 +859,7 @@ fn stale_drops_non_active_generations_from_the_store() -> Result<()> {
         updated: 1,
         signature: String::new(),
         units: vec![crate::vault::UnitEntry {
+            origin: None,
             name: "oldpkg-0000111122223333".into(),
             profile: "debug".into(),
             memo: "lib-old".into(),
@@ -928,7 +929,10 @@ fn truncated_scan_and_clock_skew_never_select_a_job_dir() -> Result<()> {
     let now = std::time::SystemTime::now();
     let week = std::time::Duration::from_secs(7 * 24 * 3600);
     let past = now.checked_sub(week * 4).expect("far enough in the past");
-    fs::File::open(&old)?.set_modified(past)?;
+    fs::OpenOptions::new()
+        .write(true)
+        .open(&old)?
+        .set_modified(past)?;
     for i in 0..4 {
         fs::write(dir.path().join(format!("b{i}")), [0u8; 8])?;
     }
@@ -1037,6 +1041,38 @@ fn a_lock_scan_failure_skips_only_that_view() {
         view_locks("broken", Err(anyhow::anyhow!("read failed"))).is_none(),
         "a scan error skips the view instead of aborting the loop"
     );
+}
+
+#[test]
+fn a_truncated_artifact_scan_is_never_a_husk() -> Result<()> {
+    let (_home, build) = synthetic_home()?;
+    let rows = who::collect(&build)?;
+    let (unit, arts) = rows.into_iter().next().expect("synthetic unit");
+    assert!(!arts.paths.is_empty(), "the fixture attaches an rlib");
+
+    let mut opts = no_selectors();
+    opts.husks = true;
+    let now = SystemTime::now();
+
+    let gone = ArtifactInfo {
+        paths: Vec::new(),
+        bytes: 0,
+        newest: None,
+        truncated: false,
+    };
+    assert!(
+        view_selectors_hit(&opts, &unit, &gone, "", None, now),
+        "a complete empty scan really is a husk"
+    );
+    let cut = ArtifactInfo {
+        truncated: true,
+        ..gone
+    };
+    assert!(
+        !view_selectors_hit(&opts, &unit, &cut, "", None, now),
+        "an unfinished scan must never select a unit as a husk"
+    );
+    Ok(())
 }
 
 #[test]

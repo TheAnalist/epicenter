@@ -74,6 +74,7 @@ fn drop_units_refuses_a_symlinked_generation() -> Result<()> {
 #[test]
 fn manifest_validation_rejects_escapes() {
     let unit = |name: &str, profile: &str, path: &str, dest: &str| UnitEntry {
+        origin: None,
         name: name.into(),
         profile: profile.into(),
         memo: "lib-x".into(),

@@ -1414,7 +1414,9 @@ fn view_selectors_hit(
         hit |= who::rustc_of(unit).starts_with(key);
     }
     if opts.husks {
-        hit |= arts.paths.is_empty();
+        // An empty list only proves the artifacts are gone when the scan
+        // finished; a truncated scan may simply not have read the `.rlib` yet.
+        hit |= arts.paths.is_empty() && !arts.truncated;
     }
     if let Some(limit) = limit {
         hit |= arts
@@ -1546,9 +1548,10 @@ fn evict_generations(build_root: &Path, opts: &Options<'_>, query: &str) -> Resu
     let mut errors = 0u64;
     let mut unlinked_views = 0usize;
     for (label, root, units) in &views {
-        let Some(_cargo_locks) = crate::job::cargo_locks(root)? else {
+        // A failed lock scan skips this view only: a later view and the store
+        // deletions must still run.
+        let Some(_cargo_locks) = view_locks(label, crate::job::cargo_locks(root)) else {
             errors += 1;
-            eprintln!("view {label} became busy — skipped");
             continue;
         };
         let _job_lock = if let Some(name) = label.strip_prefix("work/") {

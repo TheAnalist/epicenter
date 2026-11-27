@@ -378,13 +378,17 @@ Readers never write the bucket. The publisher never trusts the bucket for keys.
 1. The **public key comes from the publisher's job log or an admin channel**, never from the
    bucket. The bucket is untrusted storage.
 2. A reader is only as good as its pin. Rotating the key means re-running `setup` on every reader.
-3. Remote units are an exact match. Toolchain, host, target, profile, `RUSTFLAGS`/config,
+3. The signed index also names the **endpoint(s) it was published for** (the storage URL and the
+   reader URL). A reader accepts it only at the URL from the handoff. One key may publish several
+   prefixes safely: an index copied or served at another prefix fails the endpoint check, even
+   when the signature, key id, tier and machine tuple all match.
+4. Remote units are an exact match. Toolchain, host, target, profile, `RUSTFLAGS`/config,
    layout, registry source and `CARGO_HOME` must all match; anything else is a silent miss that
    builds locally.
-4. Keep the reader and publisher on the same runner class (OS, architecture, libc) and the same
+5. Keep the reader and publisher on the same runner class (OS, architecture, libc) and the same
    pinned toolchain. A `ubuntu-latest` reader will not match a self-hosted publisher with a
    different glibc or rustc.
-5. Epicenter does not prove a dependency is safe. It proves the publisher signed it.
+6. Epicenter does not prove a dependency is safe. It proves the publisher signed it.
 
 #### Publisher (CI, trusted branches only)
 
@@ -613,17 +617,20 @@ blobs/<sha256>             immutable stored file (gzip or raw)
 ```
 
 - `index.json` carries the schema, publisher key id, sequence, created/expiry, body SHA-256/size and the signature over its canonical bytes (domain-separated).
-- `indexes/<sha256>.json` is the canonical body: tier, publisher metadata, compatibility tuple and unit/file refs. It is immutable and addressed by the hash the signed pointer commits to.
+- `indexes/<sha256>.json` is the canonical body: tier, the signed endpoint(s), publisher metadata, compatibility tuple and unit/file refs. It is immutable and addressed by the hash the signed pointer commits to.
+- The endpoint list is part of the signed body, so it is covered by the pointer signature. It names the storage URL (`s3://bucket/prefix`) and, when `--reader-url` differs, the reader URL. A reader refuses an index whose endpoints do not include its configured `url`; trailing-slash spellings compare equal. Indexes published before this binding are refused with a re-publish hint, so upgrade the publisher and readers together.
 - `blobs/<sha256>` stores one file per object. The index records the stored hash/size and the decoded hash/size, so a reader verifies the object before decompressing it and verifies the decoded bytes again.
 - `publisher.json` mirrors the signed metadata for humans and CI logs; it is not a trust anchor.
 
 Remote parsing is strict: fields and paths are bounded, control/bidi formatting characters are rejected, registry/git URLs must not embed credentials, and an S3 prefix cannot contain empty, `.`, or `..` components. Blob imports stream against the signed decoded size; only small blobs are buffered in memory.
 
-Readers verify the pointer signature, key id, sequence/expiry, body hash/size/canonical form and then each blob. They keep the highest accepted sequence per endpoint/key under the OS state directory and reject rollback, same-sequence equivocation and expired indexes. Rotation/revocation is a trusted-channel operation: re-pin the new key with `setup`; an old-key index fails both the key-id and signature checks. A deliberate sequence reset under the same key requires clearing the local state.
+Readers verify the pointer signature, key id, sequence/expiry, body hash/size/canonical form, the signed endpoint binding and then each blob. They keep the highest accepted sequence per endpoint/key under the OS state directory and reject rollback, same-sequence equivocation and expired indexes. Rotation/revocation is a trusted-channel operation: re-pin the new key with `setup`; an old-key index fails both the key-id and signature checks. A deliberate sequence reset under the same key requires clearing the local state.
 
 `libraries` indexes contain only non-executable library/metadata units. `full` may add build-script trees and proc-macro/shared objects; a `libraries` reader accepts a `full` index but imports only non-executable units (the reader-side filter is the boundary). Path/workspace units are always excluded. `doctor` compares the last verified index tuple (rustc, Cargo, target, cargo home, flags, layout, registry source path) with this machine and names each mismatch; the reader applies the same tuple before filtering units.
 
-**Reader cache and import.** `exec` and `store restore` fetch before seeding. Verified pointer/body/blobs are cached under the per-user remote cache, and a still-valid cached index may be reused when the network is offline. The cache root, endpoint directory and cache-store directory are rejected if they are symlinks/reparse points before any read or write. Units are selected by machine tuple, tier, child profile (`--release`/`--profile`), layout and `Cargo.lock` package/version/source; only the selected units' blobs are fetched. Import stages complete unit groups, stamps raw files, keeps store files read-only, preserves gzip objects, merges the manifest once and re-signs it with the local key. A miss, incompatibility, tamper, timeout or offline falls back to a local build; `--no-remote` skips fetch and the cache overlay. Remote fetch is skipped for non-cargo commands, a missing/unreadable lock and a child `--target`.
+**Reader cache and import.** `exec` and `store restore` fetch before seeding. Verified pointer/body/blobs are cached under the per-user remote cache, and a still-valid cached index may be reused when the network is offline. The cache root, endpoint directory and cache-store directory are rejected if they are symlinks/reparse points before any read or write. Units are selected by machine tuple, tier, child profile (`--release`/`--profile`), layout and `Cargo.lock` package/version/source; only the selected units' blobs are fetched. Import stages complete unit groups, stamps raw files, keeps store files read-only, preserves gzip objects, merges the manifest once and re-signs it with the local key. Each imported unit records the endpoint and signing key id it came from; locally harvested units record none.
+
+**Revocation is local too.** `exec` and `store restore` skip any stored unit whose recorded publisher key id is not the currently pinned key, even when its bytes are otherwise valid. Re-pinning therefore revokes artifacts accepted from the old publisher, not just new fetches. The bytes stay on disk: remove them with `epicenter store evict --unit <q>` or replace them with a fresh local harvest. A new publisher that publishes identical content re-endorses it on import without rewriting files; locally harvested units are never filtered. Without a `[remote]` policy there is no pin to compare against, so the vault is treated as local state. A miss, incompatibility, tamper, timeout or offline falls back to a local build; `--no-remote` skips fetch and the cache overlay. Remote fetch is skipped for non-cargo commands, a missing/unreadable lock and a child `--target`.
 
 When the configured store is read-only, imported units go to `<remote.cache>/<endpoint+key-id>/store` and restore layers the main store first, then that cache store. The cache store is an ordinary signed vault: it is the seam for a host-populated **read-only** cache in the later multi-VM topology. A shared writable cache is out of scope. The hidden `store fetch [--dry-run] [--unit Q] [--all]` command verifies and imports without running a build; `--all` is required when no lock is available.
 
@@ -645,6 +652,7 @@ epicenter store publish \
 - A generation with several profiles requires `--profile`. Use `--generation` to override the active parity key and `--toolchain` when the build used a rustup selector.
 - Vault gzip objects are reused; the publisher verifies the decoded size/hash and the stored bytes before staging. It never recompresses.
 - It writes `blobs/`, `indexes/`, `publisher.json` and `index.json` into a private staging directory (`--out-dir`) and verifies the tree through the reader path.
+- `--reader-url` is signed into the index together with the storage URL and defaults to `--url`. Set it whenever readers reach the objects through a different URL (for example a CDN); readers must then configure exactly that URL. The handoff prints the signed value.
 - Uploads use SigV4: immutable blobs and the index body are put-if-absent; `publisher.json` and `index.json` are written last. Blobs of 100 MiB or more use multipart upload with bounded part concurrency and abort on failure. The pointer uses `If-Match`/`If-None-Match`, is read back after upload, and a same-sequence pointer with different bytes is refused.
 - IAM: readers need `s3:GetObject` on `prefix/*`. Publishers need `s3:GetObject` and `s3:PutObject` on `prefix/*`, plus `s3:AbortMultipartUpload` (multipart cleanup). `s3:ListBucket` is optional: it only turns a missing-object `HEAD` into a clean 404 instead of 403, and the publisher treats both as absent. No `s3:DeleteObject` is used.
 - `--sequence` is only for explicit recovery; the default advances past the staged index and refuses a rollback. `--valid-for` defaults to `30d` (max `90d`).
@@ -655,6 +663,7 @@ epicenter store publish \
 - The identity directory must be **persistent and private**. It also stores the last published sequence/ETag per endpoint, so a missing remote index cannot silently restart at 1. Do not put it in a CI cache, artifact, repository, bucket or the vault.
 - If an index already exists but the identity is missing, the publisher fails closed instead of silently rotating. Restore the directory or use `--rotate-key` and re-pin readers.
 - `--rotate-key` is manual. Readers must re-pin through the trusted channel; there is no automatic rotation.
+- A rotation stages the new key beside the active one and signs the index with it. The candidate is promoted only after the upload is verified. If the process is interrupted after the pointer is committed but before the promotion, the next ordinary publish promotes the staged candidate whose key id matches the committed pointer and continues; `--rotate-key` is only needed when that candidate no longer exists. Overlapping rotations stage separate per-key candidates, so one cannot overwrite another.
 - The private key is never accepted on the command line and never printed. `--expect-key-id` (or the global `publisher_key`) rejects an unexpected identity before signing.
 - The publisher fetches the remote `index.json` before staging, verifies its signature and key id, and advances the sequence. If the pointer is missing but `publisher.json` or publisher state says this bucket was published before, it fails closed unless `--reset-sequence` is explicit. `--dry-run` fetches the pointer read-only, stages locally and prints the plan without writing.
 

@@ -296,9 +296,25 @@ pub(crate) fn sweep_job_locks(work_root: &Path) {
             .strip_prefix(".exec-")
             .and_then(|rest| rest.strip_suffix(".json"))
         {
-            if !job_id.is_empty() && !work_root.join(job_id).exists() {
+            if job_id.is_empty() {
+                continue;
+            }
+            let dir = work_root.join(job_id);
+            if dir.exists() {
+                continue;
+            }
+            // Serialize with a new job that is about to take the same id: a
+            // held job lock means the dir may be recreated after this check.
+            let Ok(Some(_lock)) =
+                crate::util::FileLock::try_acquire(&job_lock_path(work_root, job_id))
+            else {
+                continue;
+            };
+            if !dir.exists() {
                 remove_record(work_root, job_id);
             }
+            drop(_lock);
+            remove_job_lock(work_root, job_id);
         }
     }
 }
@@ -836,6 +852,7 @@ pub fn run(store_root: &Path, work_root: &Path, opts: &Options<'_>) -> Result<i3
     };
     write_record(work_root, &job_id, &record)?;
 
+    let pinned_key_id = opts.remote.and_then(|policy| policy.key_id.as_deref());
     let mut restore = vault::restore_with(
         &work_dir,
         store_root,
@@ -846,6 +863,7 @@ pub fn run(store_root: &Path, work_root: &Path, opts: &Options<'_>) -> Result<i3
         selector.as_deref(),
         false,
         opts.link,
+        pinned_key_id,
     )?;
     if let Some(cache_store) = remote_fetch
         .as_ref()
@@ -861,6 +879,7 @@ pub fn run(store_root: &Path, work_root: &Path, opts: &Options<'_>) -> Result<i3
             selector.as_deref(),
             false,
             opts.link,
+            pinned_key_id,
         )?;
         restore.merge_secondary(overlay);
         // The cache layer is a real overlay: the main store's "empty
@@ -889,6 +908,13 @@ pub fn run(store_root: &Path, work_root: &Path, opts: &Options<'_>) -> Result<i3
             restore.files_linked + restore.files_copied,
             util::green(&human_bytes(restore.bytes))
         ),
+    }
+    if restore.units_revoked > 0 {
+        eprintln!(
+            "  {} {} unit(s) imported under a publisher key that is no longer pinned — skipped",
+            util::dim(&format!("{:<11}", "revoked")),
+            restore.units_revoked
+        );
     }
     eprintln!(
         "  {} CARGO_BUILD_BUILD_DIR (this job only; no config change)",

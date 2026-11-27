@@ -56,7 +56,20 @@ fn restore_falls_back_to_copy_across_filesystems() -> Result<()> {
     synthetic_build_dir(build.path())?;
     harvest(build.path(), store.path(), None, false)?;
 
-    let report = restore(view.path(), store.path(), None, None, false)?;
+    // Force the hard-link attempt so the cross-device error path is what the
+    // test exercises; `auto` may decide to copy without ever calling link(2).
+    let report = restore_with(
+        view.path(),
+        store.path(),
+        None,
+        None,
+        None,
+        None,
+        None,
+        false,
+        LinkPolicy::Link,
+        None,
+    )?;
     assert_eq!(report.errors, 0, "{:?}", report);
     let stored = units_dir(store.path(), &parity_key()?)
         .join("serde-102a33f055a8d229/deps/libserde-102a33f055a8d229.rlib");
@@ -256,6 +269,7 @@ fn restore_filters_by_profile() -> Result<()> {
         None,
         false,
         LinkPolicy::Copy,
+        None,
     )?;
     assert_eq!(debug.units_linked, 1);
     assert!(
@@ -279,6 +293,7 @@ fn restore_filters_by_profile() -> Result<()> {
         None,
         false,
         LinkPolicy::Copy,
+        None,
     )?;
     assert_eq!(release.units_linked, 1);
     assert!(
@@ -384,6 +399,7 @@ fn restore_can_filter_units_by_layout() -> Result<()> {
         None,
         false,
         LinkPolicy::Copy,
+        None,
     )?;
     assert_eq!(report.errors, 0);
     assert!(
@@ -572,5 +588,85 @@ fn restore_binds_a_unit_to_the_lock_version() -> Result<()> {
     let packages = crate::lockfile::LockIndex::parse(&lock).expect("lock parses");
     let report = restore(view.path(), store.path(), None, Some(&packages), false)?;
     assert!(report.units_linked > 0, "the matching version is seeded");
+    Ok(())
+}
+
+#[test]
+fn restore_refuses_units_imported_under_a_revoked_key() -> Result<()> {
+    let build = tempfile::tempdir()?;
+    let store = tempfile::tempdir()?;
+    synthetic_build_dir(build.path())?;
+    harvest(build.path(), store.path(), None, false)?;
+
+    let parity = parity_key()?;
+    let mut manifest = load_manifest(store.path(), &parity)?.expect("manifest");
+    let origin = crate::vault::UnitOrigin {
+        endpoint: "https://cache.example/root".into(),
+        key_id: "ed25519:0123456789abcdef".into(),
+    };
+    manifest.units[0].origin = Some(origin.clone());
+    let total = manifest.units.len();
+    let revoked_unit = manifest.units[0].clone();
+    save_manifest(store.path(), &parity, &manifest)?;
+
+    let pinned = tempfile::tempdir()?;
+    let report = restore_with(
+        pinned.path(),
+        store.path(),
+        None,
+        None,
+        None,
+        None,
+        None,
+        false,
+        LinkPolicy::Copy,
+        Some(&origin.key_id),
+    )?;
+    assert_eq!(report.units_revoked, 0);
+    assert_eq!(
+        report.units_linked, total,
+        "the pinned key still seeds every unit"
+    );
+
+    let revoked = tempfile::tempdir()?;
+    let report = restore_with(
+        revoked.path(),
+        store.path(),
+        None,
+        None,
+        None,
+        None,
+        None,
+        false,
+        LinkPolicy::Copy,
+        Some("ed25519:ffffffffffffffff"),
+    )?;
+    assert_eq!(report.units_linked, total - 1);
+    assert_eq!(report.units_revoked, 1);
+    for file in &revoked_unit.files {
+        assert!(
+            !revoked.path().join("debug").join(&file.dest).exists(),
+            "revoked bytes are never seeded: {}",
+            file.dest
+        );
+    }
+
+    let local = tempfile::tempdir()?;
+    let report = restore_with(
+        local.path(),
+        store.path(),
+        None,
+        None,
+        None,
+        None,
+        None,
+        false,
+        LinkPolicy::Copy,
+        None,
+    )?;
+    assert_eq!(
+        report.units_linked, total,
+        "no pin means nothing to compare"
+    );
     Ok(())
 }

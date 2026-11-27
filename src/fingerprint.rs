@@ -738,14 +738,21 @@ pub type StoredArtifact = (PathBuf, u64, Option<SystemTime>);
 #[derive(Default)]
 pub(crate) struct DepsIndex {
     by_suffix: HashMap<Box<str>, Vec<StoredArtifact>>,
+    /// The scan budget ran out before `deps/` was fully read, so a missing
+    /// suffix may just not have been indexed yet.
+    truncated: bool,
 }
 
 impl DepsIndex {
     /// Build the index for one profile. A missing, unreadable or symlinked
     /// `deps/` yields an empty index — the same outcome as the old per-unit
     /// probe. A hostile directory stops at the scan budget instead of walking
-    /// forever.
+    /// forever, and is then marked [`is_truncated`](Self::is_truncated).
     pub(crate) fn load(profile_dir: &Path) -> Self {
+        Self::load_with(profile_dir, &mut crate::util::ScanBudget::new("deps index"))
+    }
+
+    fn load_with(profile_dir: &Path, budget: &mut crate::util::ScanBudget) -> Self {
         let mut index = Self::default();
         let deps_dir = profile_dir.join("deps");
         // Never read through a symlinked/reparse `deps/` (the old per-unit
@@ -756,9 +763,9 @@ impl DepsIndex {
         let Ok(entries) = fs::read_dir(&deps_dir) else {
             return index;
         };
-        let mut budget = crate::util::ScanBudget::new("deps index");
         for entry in entries.flatten() {
             if !budget.take() {
+                index.truncated = true;
                 break;
             }
             // Regular files only; a symlink/FIFO here must not be copied.
@@ -784,6 +791,20 @@ impl DepsIndex {
             ));
         }
         index
+    }
+
+    /// Did the scan stop at the budget? An empty `matching` result from a
+    /// truncated index proves nothing: the file may simply be unread.
+    fn is_truncated(&self) -> bool {
+        self.truncated
+    }
+
+    #[cfg(test)]
+    fn load_with_limit(profile_dir: &Path, limit: u64) -> Self {
+        Self::load_with(
+            profile_dir,
+            &mut crate::util::ScanBudget::with_limit(limit, "deps index"),
+        )
     }
 
     /// Entries whose stem ends with `-<dir_suffix>` — the exact matcher the
@@ -818,6 +839,9 @@ pub struct ArtifactInfo {
     pub paths: Vec<StoredArtifact>,
     pub bytes: u64,
     pub newest: Option<SystemTime>,
+    /// A scan budget ran out before the artifact list was complete. An empty
+    /// `paths` then proves nothing — the files may simply be unread.
+    pub truncated: bool,
 }
 
 /// Artifacts for one unit, building a throwaway `deps/` index. Callers that
@@ -838,12 +862,12 @@ pub(crate) fn artifacts_for_indexed(
     // budget: a truncated list leaves artifacts behind instead of walking
     // forever, and eviction never removes more than it saw.
     let mut budget = crate::util::ScanBudget::new("artifact scan");
-    match unit.layout {
+    let truncated = match unit.layout {
         UnitLayout::Classic => {
             collect_classic_artifacts(build_root, unit, deps, &mut paths, &mut budget)
         }
         UnitLayout::New => collect_new_artifacts(unit, &mut paths, &mut budget),
-    }
+    };
 
     let mut bytes = 0u64;
     let mut newest: Option<SystemTime> = None;
@@ -859,16 +883,19 @@ pub(crate) fn artifacts_for_indexed(
         paths,
         bytes,
         newest,
+        truncated,
     }
 }
 
+/// Collect the classic layout's artifacts. Returns whether the list may be
+/// incomplete because a scan budget ran out.
 fn collect_classic_artifacts(
     build_root: &Path,
     unit: &Unit,
     deps: &DepsIndex,
     paths: &mut Vec<StoredArtifact>,
     budget: &mut crate::util::ScanBudget,
-) {
+) -> bool {
     paths.extend(deps.matching(&unit.dir_suffix));
 
     if unit.kind != UnitKind::Lib {
@@ -887,21 +914,24 @@ fn collect_classic_artifacts(
                 }
             }
             if walk.truncated() {
-                return;
+                return true;
             }
         }
     }
+    deps.is_truncated()
 }
 
 /// New layout: artifacts live in the unit's `out/` (rustc link outputs,
 /// build-script binaries), `run/` (run-build-script state) and at the unit
 /// root (`output`, `stderr`, `stdout`, `root-output`, …). `fingerprint/` is
 /// handled separately by the vault.
+/// Collect the new layout's artifacts. Returns whether the list may be
+/// incomplete because a scan budget ran out.
 fn collect_new_artifacts(
     unit: &Unit,
     paths: &mut Vec<(PathBuf, u64, Option<SystemTime>)>,
     budget: &mut crate::util::ScanBudget,
-) {
+) -> bool {
     for sub in ["out", "run"] {
         let dir = unit.unit_dir.join(sub);
         if !metadata_nofollow(&dir).is_ok_and(|meta| meta.is_dir()) {
@@ -918,15 +948,15 @@ fn collect_new_artifacts(
             }
         }
         if walk.truncated() {
-            return;
+            return true;
         }
     }
     let Ok(entries) = fs::read_dir(&unit.unit_dir) else {
-        return;
+        return false;
     };
     for entry in entries.flatten() {
         if !budget.take() {
-            return;
+            return true;
         }
         if !entry
             .file_type()
@@ -939,6 +969,7 @@ fn collect_new_artifacts(
             paths.push((entry.path(), meta.len(), meta.modified().ok()));
         }
     }
+    false
 }
 
 /// Read every unit's artifact list. One `deps/` index is built per profile
@@ -1330,6 +1361,59 @@ mod tests {
         // `-abc` is not the tail of `weird-abc-def`, exactly like `ends_with`.
         assert_eq!(index.matching("abc").count(), 0);
         assert_eq!(index.matching("0000000000000000").count(), 0);
+        Ok(())
+    }
+
+    #[test]
+    fn truncated_deps_index_never_reports_a_library_as_artifact_less() -> Result<()> {
+        let root = tempfile::tempdir()?;
+        let deps = root.path().join("debug/deps");
+        fs::create_dir_all(&deps)?;
+        for name in [
+            "libfoo-1122334455667788.rlib",
+            "libfoo-1122334455667788.rmeta",
+            "libbar-8877665544332211.rlib",
+        ] {
+            fs::write(deps.join(name), [0u8; 4])?;
+        }
+        let full = DepsIndex::load(&root.path().join("debug"));
+        assert!(!full.is_truncated());
+        assert_eq!(full.matching("1122334455667788").count(), 2);
+
+        let unit = Unit {
+            dir_name: "foo-1122334455667788".into(),
+            package: "foo".into(),
+            dir_suffix: "1122334455667788".into(),
+            profile: "debug".into(),
+            kind: UnitKind::Lib,
+            layout: UnitLayout::Classic,
+            fingerprint_dir: root.path().join("debug/.fingerprint/foo-1122334455667788"),
+            unit_dir: root.path().join("debug/.fingerprint/foo-1122334455667788"),
+            memo_file: "lib-foo".into(),
+            memo_hash: Some("1122334455667788".into()),
+            json: None,
+            dep_info: None,
+            files_seen: Vec::new(),
+        };
+
+        let complete = artifacts_for_indexed(root.path(), &unit, &full);
+        assert!(!complete.truncated);
+        assert_eq!(
+            complete.paths.len(),
+            2,
+            "the classic `.rlib` and `.rmeta` must attach"
+        );
+
+        let cut = DepsIndex::load_with_limit(&root.path().join("debug"), 1);
+        assert!(
+            cut.is_truncated(),
+            "an exhausted budget must mark the index"
+        );
+        let partial = artifacts_for_indexed(root.path(), &unit, &cut);
+        assert!(
+            partial.truncated,
+            "a truncated index must mark the artifact list incomplete"
+        );
         Ok(())
     }
 

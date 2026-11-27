@@ -385,6 +385,7 @@ pub fn harvest_with_trust(
                 retired.push((units.join(&plan.unit.dir_name), old));
             }
             let entry = UnitEntry {
+                origin: None,
                 name: plan.unit.dir_name.clone(),
                 profile: plan.unit.profile.clone(),
                 memo: plan.memo.clone(),
@@ -857,6 +858,8 @@ fn stage_group(
 ) -> Result<()> {
     for file in files {
         let rel = util::validate_rel(&file.path, "stored file path")?;
+        // Record the path the file is staged under, not the source spelling.
+        let stored_path = rel.to_string_lossy().replace('\\', "/");
         let dst = tmp.join(&rel);
         if let Some(parent) = dst.parent() {
             util::create_private_dir_all(parent)?;
@@ -875,7 +878,7 @@ fn stage_group(
                         format!("linking {} -> {}", blob.display(), dst.display())
                     })?;
                     entries.push(FileEntry {
-                        path: file.path.clone(),
+                        path: stored_path.clone(),
                         dest: file.dest.clone(),
                         size,
                         sha256,
@@ -891,7 +894,7 @@ fn stage_group(
         set_stamp(&dst, stamp)?;
         make_read_only(&dst)?;
         entries.push(FileEntry {
-            path: file.path.clone(),
+            path: stored_path,
             dest: file.dest.clone(),
             size,
             sha256,
@@ -1052,9 +1055,16 @@ pub(crate) fn authorize_harvest_at(
         );
     }
     let work_root = std::fs::canonicalize(work_root).unwrap_or_else(|_| work_root.to_path_buf());
+    // On Windows canonicalize returns a verbatim `\\?\` path, which does not
+    // share a lexical prefix with the normal `C:\...` spelling. Compare both
+    // the canonical and the original path so a job dir cannot escape the
+    // work-root rule by spelling alone.
+    let inside_work_root = build_root.starts_with(&work_root)
+        || std::fs::canonicalize(build_root)
+            .is_ok_and(|canonical| canonical.starts_with(&work_root));
     let token = match crate::job::job_marker_token(build_root)? {
         Some(token) => token,
-        None if build_root.starts_with(&work_root) => anyhow::bail!(
+        None if inside_work_root => anyhow::bail!(
             "job dir {} has no job marker — refusing to sign it; harvest it from the `epicenter exec --harvest` run that built it",
             build_root.display()
         ),

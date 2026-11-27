@@ -6,6 +6,9 @@ use anyhow::Result;
 use ed25519_dalek::SigningKey;
 use std::fs;
 
+/// The endpoint every test index is signed for; matches `remote_policy`.
+const ENDPOINT: &str = "https://cache.example/root";
+
 fn signing_key(seed: u8) -> SigningKey {
     SigningKey::from_bytes(&[seed; 32])
 }
@@ -66,6 +69,7 @@ fn body_for(
         created: now.saturating_sub(60),
         expires: now + 86_400,
         tier,
+        endpoints: vec![ENDPOINT.to_string()],
         publisher: publisher(now),
         compatibility: Compatibility::from_local(&local_environment(), &units).unwrap(),
         units,
@@ -152,12 +156,95 @@ fn index_round_trip_is_canonical_and_verified() -> Result<()> {
     write_index_tree(dir.path(), &index)?;
     assert!(dir.path().join(PUBLISHER_FILE).is_file());
 
-    let verified = read_index_tree(dir.path(), &public_key(&key), RemoteTier::Libraries, now)?;
+    let verified = read_index_tree(
+        dir.path(),
+        &public_key(&key),
+        RemoteTier::Libraries,
+        ENDPOINT,
+        now,
+    )?;
     assert_eq!(verified.pointer().sequence, 3);
     assert_eq!(verified.body().tier, RemoteTier::Libraries);
     assert_eq!(verified.body_bytes(), index.body_bytes());
     assert!(index.pointer().signature.len() == 128);
     Ok(())
+}
+
+#[test]
+fn an_index_is_only_valid_at_the_endpoint_it_names() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let now = now_secs();
+    let key = signing_key(7);
+    let body = body_for(&key, now, 21, RemoteTier::Libraries, Vec::new());
+    let index = make_index(body, &key, now)?;
+    write_index_tree(dir.path(), &index)?;
+    let pinned = public_key(&key);
+
+    // Accepted at the signed endpoint, including its trailing-slash spelling.
+    assert!(read_index_tree(dir.path(), &pinned, RemoteTier::Libraries, ENDPOINT, now).is_ok());
+    let slash = format!("{ENDPOINT}/");
+    assert!(read_index_tree(dir.path(), &pinned, RemoteTier::Libraries, &slash, now).is_ok());
+
+    // The same key can sign another prefix, but this index must not verify
+    // there: serving it at a different endpoint is a cross-prefix replay.
+    let other = "https://cache.example/other-root";
+    let err = read_index_tree(dir.path(), &pinned, RemoteTier::Libraries, other, now)
+        .expect_err("cross-prefix replay must fail");
+    assert!(format!("{err:#}").contains("signed for"), "{err:#}");
+    Ok(())
+}
+
+#[test]
+fn an_index_without_an_endpoint_is_refused() -> Result<()> {
+    let now = now_secs();
+    let key = signing_key(7);
+
+    let mut body = body_for(&key, now, 22, RemoteTier::Libraries, Vec::new());
+    body.endpoints.clear();
+    let err = make_index(body, &key, now).expect_err("an unbound index must not be signed");
+    assert!(format!("{err:#}").contains("signed endpoint"), "{err:#}");
+
+    // A body written by an older publisher has no `endpoints` field at all.
+    let mut legacy = body_for(&key, now, 23, RemoteTier::Libraries, Vec::new());
+    legacy.endpoints.clear();
+    let bytes = serde_json::to_vec(&legacy)?;
+    assert!(
+        !bytes.windows(9).any(|window| window == b"endpoints"),
+        "the empty list serializes as absent"
+    );
+    let parsed: IndexBody = serde_json::from_slice(&bytes)?;
+    assert!(parsed.endpoints.is_empty());
+    let err = parsed
+        .validate_shape()
+        .expect_err("an unbound body must be refused");
+    assert!(format!("{err:#}").contains("signed endpoint"), "{err:#}");
+    Ok(())
+}
+
+#[test]
+fn endpoint_binding_rejects_duplicates_and_bad_urls() {
+    let now = now_secs();
+    let key = signing_key(7);
+    let mut body = body_for(&key, now, 24, RemoteTier::Libraries, Vec::new());
+
+    body.endpoints = vec![ENDPOINT.to_string(), format!("{ENDPOINT}/")];
+    assert!(
+        format!("{:#}", body.validate_shape().unwrap_err()).contains("duplicate"),
+        "trailing-slash spellings are one endpoint"
+    );
+
+    body.endpoints = vec!["http://cache.example/root".to_string()];
+    assert!(body.validate_shape().is_err(), "TLS is mandatory");
+
+    body.endpoints = vec![
+        ENDPOINT.to_string(),
+        "https://cache.example/two".to_string(),
+        "https://cache.example/three".to_string(),
+    ];
+    assert!(
+        body.validate_shape().is_err(),
+        "the endpoint list is bounded"
+    );
 }
 
 #[test]
@@ -212,7 +299,17 @@ fn body_hash_size_and_canonical_form_are_enforced() -> Result<()> {
         "unexpected error: {err:#}"
     );
 
-    assert!(verify_index(bytes, bytes, &public_key(&key), RemoteTier::Libraries, now).is_err());
+    assert!(
+        verify_index(
+            bytes,
+            bytes,
+            &public_key(&key),
+            RemoteTier::Libraries,
+            ENDPOINT,
+            now
+        )
+        .is_err()
+    );
     Ok(())
 }
 
@@ -501,6 +598,7 @@ fn tier_gate_rejects_executables_in_libraries() -> Result<()> {
             bytes,
             &public_key(&key),
             RemoteTier::Libraries,
+            ENDPOINT,
             now
         )
         .is_ok(),
@@ -512,6 +610,7 @@ fn tier_gate_rejects_executables_in_libraries() -> Result<()> {
             bytes,
             &public_key(&key),
             RemoteTier::Full,
+            ENDPOINT,
             now
         )
         .is_ok()
@@ -595,6 +694,14 @@ fn executable_destinations_are_classified_without_a_benign_staging_path() -> Res
         (
             "deps/libdemo.rlib",
             "build/demo/out/helper.rlib",
+            FileRole::Extra,
+            true,
+        ),
+        // Windows-produced manifests use `\`; the canonical destination is
+        // still Cargo's build tree, so a libraries reader must reject it.
+        (
+            "deps/libdemo.rlib",
+            "build\\demo\\out\\tool",
             FileRole::Extra,
             true,
         ),
@@ -711,6 +818,7 @@ fn path_workspace_and_path_traversal_are_rejected() -> Result<()> {
             b"{}",
             &public_key(&key),
             RemoteTier::Libraries,
+            ENDPOINT,
             now
         )
         .is_err()
@@ -991,6 +1099,7 @@ fn publisher_report_mirrors_the_signed_metadata() -> Result<()> {
     assert_eq!(report.sequence, 17);
     assert_eq!(report.key_id, index.pointer().key_id);
     assert_eq!(report.tier, RemoteTier::Full);
+    assert_eq!(report.endpoints, vec![ENDPOINT.to_string()]);
     assert_eq!(report.body_sha256, index.pointer().body_sha256);
     Ok(())
 }
@@ -1018,6 +1127,7 @@ fn body_for_local(
         created: now.saturating_sub(60),
         expires: now + 86_400,
         tier,
+        endpoints: vec![ENDPOINT.to_string()],
         publisher: publisher(now),
         compatibility: Compatibility::from_local(local, &units).unwrap(),
         units,

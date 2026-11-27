@@ -861,12 +861,13 @@ fn remove_tree_path(target: &Path) -> Result<()> {
                 return match remove_entry_by_handle(target) {
                     Ok(()) => Ok(()),
                     Err(err) if is_not_found(&err) => Ok(()),
-                    Err(err) => Err(err).with_context(|| {
-                        format!(
+                    Err(err) => {
+                        let message = format!(
                             "removing {} after it changed type: {err:#}",
                             target.display()
-                        )
-                    }),
+                        );
+                        Err(err).context(message)
+                    }
                 };
             }
         };

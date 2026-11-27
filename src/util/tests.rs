@@ -307,9 +307,12 @@ fn remove_file_and_empty_dir_stay_under_the_root() -> Result<()> {
 
 #[cfg(windows)]
 fn make_junction(link: &Path, target: &Path) -> Result<()> {
-    let script = format!(r#"mklink /J "{}" "{}""#, link.display(), target.display());
+    // Pass each argument separately: `cmd /C` strips the outer quotes when
+    // the whole command is one argument, which makes `mklink` reject paths.
     let status = std::process::Command::new("cmd")
-        .args(["/C", &script])
+        .args(["/C", "mklink", "/J"])
+        .arg(link)
+        .arg(target)
         .status()?;
     if !status.success() {
         anyhow::bail!("mklink /J failed for {}", link.display());

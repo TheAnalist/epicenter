@@ -3,6 +3,7 @@
 
 use anyhow::{Context, Result, bail, ensure};
 use rayon::{ThreadPool, prelude::*};
+use sha2::{Digest, Sha256};
 use std::io::{Read, Seek, SeekFrom, Write};
 use std::path::Path;
 use std::sync::Arc;
@@ -23,6 +24,20 @@ const MULTIPART_MAX_PART: u64 = 64 * 1024 * 1024;
 pub(super) const MAX_MULTIPART_PARTS: u64 = 10_000;
 const MIB: u64 = 1024 * 1024;
 const MAX_UPLOAD_ID_BYTES: usize = 2048;
+
+/// Stream bytes into a SHA-256 state without buffering the object.
+struct HashSink(Sha256);
+
+impl Write for HashSink {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        self.0.update(buf);
+        Ok(buf.len())
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
 
 #[derive(Clone)]
 pub struct S3Client {
@@ -294,12 +309,22 @@ impl S3Client {
                     found.trim(),
                     expected
                 ),
-                None => bail!(
-                    "S3 object {} already exists but the store returned no x-amz-checksum-sha256, \
-                     so its bytes cannot be verified without overwriting; delete the object or \
-                     publish to a store that reports SHA-256 checksums",
-                    upload.key
-                ),
+                None => {
+                    // Stores that do not report a checksum (including the
+                    // publisher's own multipart objects) can still be verified
+                    // by downloading and hashing. This is a republish path, not
+                    // a reader hot path, and `copy_to` caps the stream at the
+                    // expected size.
+                    let mut sink = HashSink(Sha256::new());
+                    self.get_response(&upload.key)?
+                        .copy_to(&mut sink, upload.size)?;
+                    let found = format!("{:x}", sink.0.finalize());
+                    ensure!(
+                        found == upload.sha256,
+                        "S3 object {} already exists with different bytes",
+                        upload.key
+                    );
+                }
             }
         } else {
             let bytes = self.get(&upload.key, upload.size)?;

@@ -23,7 +23,7 @@ fn failed_import_leaves_no_partial_unit() -> Result<()> {
             source: ImportSource::Raw(file),
         }],
     }];
-    assert!(import_units(store.path(), "generation", "test", &units).is_err());
+    assert!(import_units(store.path(), "generation", "test", &units, None).is_err());
     assert!(stored_units(store.path())?.is_empty());
     assert!(
         !store

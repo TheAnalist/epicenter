@@ -341,7 +341,8 @@ pub(super) struct PublishArgs {
     /// Override the configured remote URL. Must be `s3://bucket/prefix`.
     #[arg(long)]
     pub(super) url: Option<String>,
-    /// Reader-facing URL for the printed setup handoff (defaults to --url).
+    /// Reader-facing URL signed into the index and printed in the setup handoff
+    /// (defaults to --url). Readers accept the index only at a signed URL.
     #[arg(long)]
     pub(super) reader_url: Option<String>,
     /// Publish tier; `libraries` excludes executable units.

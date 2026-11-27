@@ -515,6 +515,56 @@ fn multipart_skips_a_present_blob_without_creating_an_upload() -> anyhow::Result
 }
 
 #[test]
+fn multipart_existing_blob_without_checksum_is_hashed() -> anyhow::Result<()> {
+    let seen = Arc::new(Mutex::new(Vec::new()));
+    let capture = seen.clone();
+    let bytes = b"payload".to_vec();
+    let sha256 = sha256_hex(&bytes);
+    let size = bytes.len() as u64;
+    let body = bytes.clone();
+    let server = start_server(move |request| {
+        capture.lock().unwrap().push(request.clone());
+        if request.method == "HEAD" {
+            let mut response = MockResponse::ok(Vec::new());
+            response
+                .headers
+                .push(("content-length".into(), size.to_string()));
+            response
+        } else if request.method == "GET" {
+            MockResponse::ok(body.clone())
+        } else {
+            MockResponse::not_found()
+        }
+    })?;
+    let endpoint = S3Endpoint::parse(
+        "s3://bucket/prefix",
+        "us-east-1",
+        Some(Url::parse(&format!("https://{}", server.addr))?),
+    )?;
+    let config = config_with_ca(Endpoint::S3(endpoint), &server.ca);
+    let client = S3Client::new(&config)?;
+    let upload = Upload {
+        key: "blobs/large".into(),
+        source: PathBuf::from("/nonexistent"),
+        sha256,
+        size,
+        mode: UploadMode::PutIfAbsent,
+        kind: UploadKind::Blob,
+    };
+    let outcome = client.put_multipart(&upload, Precondition::IfAbsent)?;
+    assert_eq!(outcome.status, PutStatus::AlreadyExists);
+    let seen = seen.lock().unwrap();
+    assert_eq!(
+        seen.iter()
+            .map(|request| request.method.as_str())
+            .collect::<Vec<_>>(),
+        vec!["HEAD", "GET"],
+        "a missing checksum must be verified by downloading the object"
+    );
+    Ok(())
+}
+
+#[test]
 fn multipart_aborts_after_a_lost_conditional_complete() -> anyhow::Result<()> {
     use std::sync::atomic::{AtomicUsize, Ordering};
 
@@ -823,9 +873,14 @@ fn put_refuses_to_reuse_a_same_size_blob_with_a_different_checksum() -> anyhow::
     let bytes = b"payload".to_vec();
     let sha256 = sha256_hex(&bytes);
     let wrong = checksum_sha256(&"cd".repeat(32)).expect("valid digest");
-    for (label, checksum, expected) in [
-        ("mismatch", Some(wrong), "refusing to reuse"),
-        ("missing", None, "cannot be verified"),
+    for (label, checksum, body, expected) in [
+        ("mismatch", Some(wrong), None, "refusing to reuse"),
+        (
+            "missing",
+            None,
+            Some(b"wrong!!".to_vec()),
+            "different bytes",
+        ),
     ] {
         let size = bytes.len() as u64;
         let server = start_server(move |request| {
@@ -844,6 +899,8 @@ fn put_refuses_to_reuse_a_same_size_blob_with_a_different_checksum() -> anyhow::
                         .push(("x-amz-checksum-sha256".into(), checksum.clone()));
                 }
                 response
+            } else if let Some(body) = &body {
+                MockResponse::ok(body.clone())
             } else {
                 MockResponse::not_found()
             }

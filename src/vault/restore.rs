@@ -49,6 +49,9 @@ pub struct RestoreReport {
     pub files_copied: usize,
     pub files_existing: usize,
     pub files_missing: usize,
+    /// Units imported under a publisher key that is no longer pinned; restore
+    /// deliberately leaves them out so revoked content is not seeded.
+    pub units_revoked: usize,
     pub bytes: u64,
     pub errors: usize,
     /// Integrity failures (hash/size/owner/symlink). These abort `exec` and
@@ -65,6 +68,7 @@ impl RestoreReport {
         self.files_linked += other.files_linked;
         self.files_copied += other.files_copied;
         self.files_missing += other.files_missing;
+        self.units_revoked += other.units_revoked;
         self.bytes = self.bytes.saturating_add(other.bytes);
         self.errors += other.errors;
         self.fatal_errors += other.fatal_errors;
@@ -480,6 +484,7 @@ pub fn restore(
         None,
         dry_run,
         LinkPolicy::Auto,
+        None,
     )
 }
 
@@ -501,13 +506,16 @@ pub fn restore_policy(
         None,
         dry_run,
         link,
+        None,
     )
 }
 
 /// Restore for a specific toolchain/layout (`exec` with a `+toolchain` or a
 /// new-layout child). `layout` skips units stored in the other build-dir
 /// layout; `profile` skips units stored for another Cargo profile; the plain
-/// [`restore`] accepts every stored unit.
+/// [`restore`] accepts every stored unit. `pinned_key_id` is the currently
+/// configured remote publisher key: a unit imported under another key is
+/// skipped, so revoking a key also revokes the bytes it supplied.
 pub fn restore_with(
     view_root: &Path,
     store_root: &Path,
@@ -518,6 +526,7 @@ pub fn restore_with(
     selector: Option<&str>,
     dry_run: bool,
     link: LinkPolicy,
+    pinned_key_id: Option<&str>,
 ) -> Result<RestoreReport> {
     let parity = parity_key_of(selector)?;
     let mut report = RestoreReport {
@@ -557,6 +566,13 @@ pub fn restore_with(
     // to decide before any worker starts.
     let mut jobs: Vec<(usize, &UnitEntry)> = Vec::new();
     for (at, entry) in manifest.units.iter().enumerate() {
+        if let Some(pin) = pinned_key_id
+            && let Some(origin) = &entry.origin
+            && origin.key_id != pin
+        {
+            report.units_revoked += 1;
+            continue;
+        }
         if let Some(query) = unit_filter {
             if !unit_name_matches(&entry.name, query) {
                 continue;
@@ -601,6 +617,7 @@ pub fn restore_with(
     let owners = if parallel {
         destination_owners(&jobs, |entry, file| {
             source_available(&units, &generation_root, entry, file)
+                && source_matches(&units, &generation_root, entry, file)
         })
     } else {
         std::collections::HashMap::new()
@@ -666,7 +683,14 @@ fn dest_key(entry: &UnitEntry, file: &FileEntry) -> String {
 
 fn dest_key_with(profile: &str, dest: &str, case_insensitive: bool) -> String {
     if case_insensitive {
-        format!("{}/{}", profile.to_lowercase(), dest.to_lowercase())
+        // Windows treats `\` and `/` as the same separator and paths
+        // case-insensitively; the owner map must do the same or two units can
+        // race for one destination.
+        format!(
+            "{}/{}",
+            profile.to_lowercase(),
+            dest.replace('\\', "/").to_lowercase()
+        )
     } else {
         format!("{profile}/{dest}")
     }
@@ -714,10 +738,35 @@ fn source_available(
     }
 }
 
+/// True when the recorded bytes still match the signed size/hash. A shared
+/// destination must not be reserved by a provider whose source is corrupt:
+/// the parallel walk would skip every later provider and leave the path
+/// absent. The check runs only for destinations claimed by more than one
+/// selected unit.
+fn source_matches(
+    units: &Path,
+    generation_root: &Path,
+    entry: &UnitEntry,
+    file: &FileEntry,
+) -> bool {
+    match &file.object {
+        Some(object) => {
+            let src = generation_root.join(object);
+            crate::util::decompress_file_hashed(&src, true, file.size)
+                .is_ok_and(|(size, hash)| size == file.size && hash == file.sha256)
+        }
+        None => {
+            let src = units.join(&entry.name).join(&file.path);
+            crate::util::verify_file_hash(&src, file.size, &file.sha256, "restore source").is_ok()
+        }
+    }
+}
+
 /// Resolve shared destinations in manifest order. Only destinations claimed
 /// by more than one selected unit need a provider probe; a uniquely owned
 /// destination is left to its unit, which reports its own outcome. A unit
-/// whose source is absent never owns the path, so a later provider can land.
+/// whose source is absent or corrupt never owns the path, so a later provider
+/// can land.
 fn destination_owners<F>(
     jobs: &[(usize, &UnitEntry)],
     available: F,
@@ -1121,6 +1170,7 @@ mod tests {
 
     fn unit(name: &str, files: Vec<FileEntry>) -> UnitEntry {
         UnitEntry {
+            origin: None,
             name: name.into(),
             profile: "debug".into(),
             memo: "lib-crate".into(),
@@ -1152,6 +1202,11 @@ mod tests {
             dest_key_with("debug", "deps/Foo.rlib", false),
             dest_key_with("debug", "deps/foo.rlib", false)
         );
+        assert_eq!(
+            dest_key_with("debug", "deps\\Foo.rlib", true),
+            dest_key_with("debug", "deps/foo.rlib", true),
+            "both separators name one Windows destination"
+        );
     }
 
     #[test]
@@ -1171,6 +1226,37 @@ mod tests {
             Some(&1),
             "the provider that can supply the file owns the destination"
         );
+    }
+
+    #[test]
+    fn corrupt_shared_source_is_not_an_owner() -> Result<()> {
+        let store = tempfile::tempdir()?;
+        let units = store.path().join("gen/units");
+        let name = "a-0000000000000000";
+        let dir = units.join(name).join("deps");
+        fs::create_dir_all(&dir)?;
+        let source = dir.join("libx.rlib");
+        fs::write(&source, b"good")?;
+        let hash = util::sha256_file(&source)?;
+        let entry = unit(
+            name,
+            vec![FileEntry {
+                path: "deps/libx.rlib".into(),
+                dest: "deps/libx.rlib".into(),
+                size: 4,
+                sha256: hash,
+                role: "artifact".into(),
+                object: None,
+            }],
+        );
+        let generation = store.path().join("gen");
+        assert!(source_matches(&units, &generation, &entry, &entry.files[0]));
+        fs::write(&source, b"evil")?;
+        assert!(
+            !source_matches(&units, &generation, &entry, &entry.files[0]),
+            "a corrupt provider must not reserve a shared destination"
+        );
+        Ok(())
     }
 
     #[test]

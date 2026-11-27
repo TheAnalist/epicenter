@@ -13,7 +13,10 @@
 //!
 //! The pointer commits to the body hash and size and carries the sequence,
 //! creation/expiry and signature. A body that does not hash to the committed
-//! value is never parsed. Readers persist the highest accepted sequence per
+//! value is never parsed. The body also names the endpoint(s) the publisher
+//! signed it for: a reader accepts the index only at a URL from that list, so
+//! a compatible index cannot be replayed at another prefix even when one
+//! signer publishes several. Readers persist the highest accepted sequence per
 //! endpoint/key and refuse rollbacks, equivocation and expired indexes.
 //!
 //! The CI-only publisher turns one vault generation into that tree under a
@@ -120,6 +123,13 @@ pub fn blob_path(root: &Path, sha256: &str) -> Result<PathBuf> {
 pub fn body_path(root: &Path, sha256: &str) -> Result<PathBuf> {
     ensure_sha256(sha256, "index body SHA-256")?;
     Ok(root.join(INDEXES_DIR).join(format!("{sha256}.json")))
+}
+
+/// Endpoint equality for the signed index binding. The URL validator accepts a
+/// single trailing slash, so two spellings of the same endpoint compare equal;
+/// everything else must match the signed value exactly.
+pub(crate) fn same_endpoint(signed: &str, configured: &str) -> bool {
+    signed.trim_end_matches('/') == configured.trim_end_matches('/')
 }
 
 /// Read a local regular file with a hard cap and no symlink following.

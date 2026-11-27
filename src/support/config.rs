@@ -152,16 +152,93 @@ impl CargoEdit {
     }
 }
 
+/// Index of a root-level dotted `build.<key> = ...` assignment.
+///
+/// Dotted keys only count at the document root (before the first table
+/// header), which is exactly where `read_table_key` accepts them.
+fn dotted_build_line(lines: &[String], key: &str) -> Option<usize> {
+    let dotted = format!("build.{key}");
+    for (index, line) in lines.iter().enumerate() {
+        let trimmed = line.trim();
+        if trimmed.starts_with('[') && trimmed.ends_with(']') {
+            return None;
+        }
+        if trimmed
+            .split_once('=')
+            .is_some_and(|(candidate, _)| bare_key(candidate) == dotted)
+        {
+            return Some(index);
+        }
+    }
+    None
+}
+
+/// Drop every `key = ...` line inside the `[build]` table. Returns whether one
+/// was found.
+fn drop_build_key_lines(lines: &mut Vec<String>, key: &str) -> bool {
+    let mut in_build = false;
+    let mut removed = false;
+    lines.retain(|line| {
+        let trimmed = line.trim();
+        if trimmed.starts_with('[') && trimmed.ends_with(']') {
+            in_build = trimmed.replace([' ', '\t'], "") == "[build]";
+            return true;
+        }
+        let doomed = in_build
+            && trimmed
+                .split_once('=')
+                .is_some_and(|(candidate, _)| key_matches(candidate, key));
+        removed |= doomed;
+        !doomed
+    });
+    removed
+}
+
+/// Insert or replace `wanted` inside the `[build]` table that starts at
+/// `header`. Mutates `lines`; the caller writes the joined text back.
+fn set_build_table_key(
+    lines: &mut Vec<String>,
+    header: usize,
+    key: &str,
+    wanted: &str,
+) -> CargoEdit {
+    // Scan to the next table header: that is the whole [build] table.
+    let mut j = header + 1;
+    while j < lines.len() {
+        let t = lines[j].trim();
+        if t.starts_with('[') && t.ends_with(']') {
+            break;
+        }
+        if t.split_once('=').is_some_and(|(k, _)| key_matches(k, key)) {
+            if t == wanted {
+                return CargoEdit::AlreadySet;
+            }
+            lines[j] = wanted.to_string();
+            return CargoEdit::Replaced;
+        }
+        j += 1;
+    }
+    lines.insert(header + 1, wanted.to_string());
+    CargoEdit::Inserted
+}
+
 /// Sets `key = 'value'` (or `key = value` for booleans) inside the `[build]`
 /// table of a Cargo config, as pure text surgery so user comments and
 /// formatting survive untouched. Mutates `text` in place; the return value
 /// only describes what changed.
+///
+/// Cargo accepts the same setting as a root-level dotted assignment
+/// (`build.build-dir = ...`) or under a `[build]` header, and reads resolve
+/// the dotted form first. The edit therefore follows the form already in the
+/// file: appending a `[build]` table next to a dotted assignment would define
+/// the key twice and leave the stale value winning.
 fn set_build_key(text: &mut String, key: &str, value: &str, is_bool: bool) -> CargoEdit {
-    let wanted = if is_bool {
-        format!("{key} = {value}")
+    let value_text = if is_bool {
+        value.to_string()
     } else {
-        format!("{key} = '{value}'")
+        format!("'{value}'")
     };
+    let wanted = format!("{key} = {value_text}");
     let mut lines: Vec<String> = text.lines().map(str::to_string).collect();
 
     // Exact header match (whitespace-insensitive) — `.contains("[build]")`
@@ -170,67 +247,66 @@ fn set_build_key(text: &mut String, key: &str, value: &str, is_bool: bool) -> Ca
         .iter()
         .position(|l| l.trim().replace([' ', '\t'], "") == "[build]");
 
-    match header {
-        Some(i) => {
-            // Scan to the next table header: that is the whole [build] table.
-            let mut j = i + 1;
-            while j < lines.len() {
-                let t = lines[j].trim();
-                if t.starts_with('[') && t.ends_with(']') {
-                    break;
-                }
-                if t.split_once('=').is_some_and(|(k, _)| key_matches(k, key)) {
-                    if t == wanted {
-                        return CargoEdit::AlreadySet;
-                    }
-                    lines[j] = wanted;
-                    *text = lines.join("\n") + "\n";
-                    return CargoEdit::Replaced;
-                }
-                j += 1;
+    let mut repaired = false;
+    let edit = if let Some(index) = dotted_build_line(&lines, key) {
+        match header {
+            Some(i) => {
+                // A dotted root key plus a `[build]` header is invalid TOML
+                // (the dotted key already defines the table), and the reader
+                // resolves the dotted value. Fold the edit into the table form
+                // and drop the dotted line so one definition remains.
+                lines.remove(index);
+                let i = if index < i { i - 1 } else { i };
+                let edit = set_build_table_key(&mut lines, i, key, &wanted);
+                // The value may already be right, but removing the duplicate
+                // definition still has to be written.
+                repaired = edit == CargoEdit::AlreadySet;
+                edit
             }
-            lines.insert(i + 1, wanted);
-            *text = lines.join("\n") + "\n";
-            CargoEdit::Inserted
-        }
-        None => {
-            let needs_blank = lines.last().map_or(false, |l| !l.trim().is_empty());
-            if needs_blank {
-                lines.push(String::new());
+            None => {
+                let current = lines[index]
+                    .trim()
+                    .split_once('=')
+                    .map(|(_, found)| clean_toml_value(found));
+                if current.as_deref() == Some(value) {
+                    CargoEdit::AlreadySet
+                } else {
+                    lines[index] = format!("build.{wanted}");
+                    CargoEdit::Replaced
+                }
             }
-            lines.push("[build]".to_string());
-            lines.push(wanted);
-            *text = lines.join("\n") + "\n";
-            CargoEdit::Appended
         }
+    } else if let Some(i) = header {
+        set_build_table_key(&mut lines, i, key, &wanted)
+    } else {
+        let needs_blank = lines.last().map_or(false, |l| !l.trim().is_empty());
+        if needs_blank {
+            lines.push(String::new());
+        }
+        lines.push("[build]".to_string());
+        lines.push(wanted);
+        CargoEdit::Appended
+    };
+
+    if edit != CargoEdit::AlreadySet || repaired {
+        *text = lines.join("\n") + "\n";
     }
+    if repaired { CargoEdit::Replaced } else { edit }
 }
 
-/// Delete `key = ...` from the `[build]` table, if present. Mutates `text`;
-/// leaves it untouched when the key is absent.
+/// Delete `key = ...` from the `[build]` table (header or root-level dotted
+/// form), if present. Mutates `text`; leaves it untouched when the key is
+/// absent.
 fn remove_build_key(text: &mut String, key: &str) -> CargoEdit {
-    let mut out: Vec<String> = Vec::new();
-    let mut in_build = false;
+    let mut lines: Vec<String> = text.lines().map(str::to_string).collect();
     let mut removed = false;
-    for line in text.lines() {
-        let trimmed = line.trim();
-        if trimmed.starts_with('[') && trimmed.ends_with(']') {
-            in_build = trimmed.replace([' ', '\t'], "") == "[build]";
-            out.push(line.to_string());
-            continue;
-        }
-        if in_build
-            && trimmed
-                .split_once('=')
-                .map_or(false, |(candidate, _)| key_matches(candidate, key))
-        {
-            removed = true;
-            continue;
-        }
-        out.push(line.to_string());
+    if let Some(index) = dotted_build_line(&lines, key) {
+        lines.remove(index);
+        removed = true;
     }
+    removed |= drop_build_key_lines(&mut lines, key);
     if removed {
-        *text = out.join("\n") + "\n";
+        *text = lines.join("\n") + "\n";
         CargoEdit::Removed
     } else {
         CargoEdit::AlreadySet
@@ -1688,6 +1764,120 @@ mod tests {
             read_build_key("build.build-dir = '/tmp/dotted'\n", "build-dir"),
             Some("/tmp/dotted".to_string())
         );
+    }
+
+    #[test]
+    fn dotted_build_dir_is_updated_in_place() {
+        let mut src =
+            "build.build-dir = '/old'\nbuild.incremental = false\n\n[net]\nx = 1\n".to_string();
+        let edit = set_build_key(&mut src, "build-dir", "/new", false);
+        assert_eq!(edit, CargoEdit::Replaced);
+        assert!(
+            src.contains("build.build-dir = '/new'"),
+            "dotted assignment must be updated:\n{src}"
+        );
+        assert!(
+            !src.contains("[build]"),
+            "must not add a duplicate table:\n{src}"
+        );
+        assert!(
+            src.contains("build.incremental = false") && src.contains("[net]"),
+            "the rest of the file must survive:\n{src}"
+        );
+        assert_eq!(
+            read_build_key(&src, "build-dir"),
+            Some("/new".to_string()),
+            "lookup and edit must agree"
+        );
+    }
+
+    #[test]
+    fn dotted_build_dir_already_set_is_a_no_op() {
+        let mut src = "build.build-dir = '/cache'\n".to_string();
+        let original = src.clone();
+        let edit = set_build_key(&mut src, "build-dir", "/cache", false);
+        assert_eq!(edit, CargoEdit::AlreadySet);
+        assert_eq!(src, original);
+    }
+
+    #[test]
+    fn dotted_boolean_setting_is_updated_in_place() {
+        let mut src = "build.incremental = false\n".to_string();
+        let edit = set_build_key(&mut src, "incremental", "true", true);
+        assert_eq!(edit, CargoEdit::Replaced);
+        assert_eq!(src, "build.incremental = true\n");
+        assert!(!src.contains("[build]"));
+        assert_eq!(
+            read_build_key(&src, "incremental"),
+            Some("true".to_string())
+        );
+    }
+
+    #[test]
+    fn duplicate_dotted_and_table_definitions_are_repaired() {
+        // A dotted root key plus a `[build]` header is invalid TOML; the reader
+        // resolves the dotted value, so the edit folds both into the table and
+        // leaves a single, valid definition.
+        let mut src = "build.build-dir = '/a'\n[build]\nbuild-dir = '/b'\n".to_string();
+        let edit = set_build_key(&mut src, "build-dir", "/c", false);
+        assert_eq!(edit, CargoEdit::Replaced);
+        assert_eq!(src.matches("build-dir").count(), 1, "got:\n{src}");
+        assert!(src.starts_with("[build]\nbuild-dir = '/c'"), "got:\n{src}");
+        assert_eq!(read_build_key(&src, "build-dir"), Some("/c".to_string()));
+        assert!(src.parse::<toml::Value>().is_ok(), "invalid TOML:\n{src}");
+    }
+
+    #[test]
+    fn duplicate_definition_is_dropped_even_when_the_value_matches() {
+        let mut src = "build.build-dir = '/c'\n[build]\nbuild-dir = '/c'\n".to_string();
+        let edit = set_build_key(&mut src, "build-dir", "/c", false);
+        assert_eq!(edit, CargoEdit::Replaced);
+        assert_eq!(src, "[build]\nbuild-dir = '/c'\n");
+        assert!(src.parse::<toml::Value>().is_ok(), "invalid TOML:\n{src}");
+    }
+
+    #[test]
+    fn cache_root_override_applies_to_both_forms() {
+        // `--cache-root` becomes the `build-dir` value before the edit; the
+        // write must land on whichever form the file already uses.
+        let mut dotted = "build.build-dir = '/old'\n".to_string();
+        assert_eq!(
+            set_build_key(&mut dotted, "build-dir", "/override", false),
+            CargoEdit::Replaced
+        );
+        assert!(
+            dotted.contains("build.build-dir = '/override'"),
+            "got:\n{dotted}"
+        );
+        assert_eq!(
+            read_build_key(&dotted, "build-dir"),
+            Some("/override".to_string())
+        );
+
+        let mut table = "[build]\nbuild-dir = '/old'\n".to_string();
+        assert_eq!(
+            set_build_key(&mut table, "build-dir", "/override", false),
+            CargoEdit::Replaced
+        );
+        assert_eq!(table.matches("build-dir").count(), 1, "got:\n{table}");
+        assert!(
+            table.contains("[build]\nbuild-dir = '/override'"),
+            "got:\n{table}"
+        );
+        assert_eq!(
+            read_build_key(&table, "build-dir"),
+            Some("/override".to_string())
+        );
+    }
+
+    #[test]
+    fn dotted_wrapper_is_removed() {
+        let mut src = "build.rustc-wrapper = 'kache'\nbuild.build-dir = '/c'\n".to_string();
+        let edit = remove_build_key(&mut src, "rustc-wrapper");
+        assert_eq!(edit, CargoEdit::Removed);
+        assert!(!src.contains("rustc-wrapper"));
+        assert!(src.contains("build.build-dir = '/c'"), "got:\n{src}");
+        assert_eq!(read_build_key(&src, "rustc-wrapper"), None);
     }
 
     #[test]

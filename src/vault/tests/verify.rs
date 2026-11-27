@@ -49,6 +49,7 @@ fn a_shared_blob_is_checked_once_and_reported_per_reference() {
         object: Some(object.into()),
     };
     let unit = |name: &str, size: u64| UnitEntry {
+        origin: None,
         name: name.into(),
         profile: "debug".into(),
         memo: "lib-x".into(),

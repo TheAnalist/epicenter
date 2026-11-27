@@ -174,6 +174,11 @@ pub struct IndexBody {
     pub created: u64,
     pub expires: u64,
     pub tier: RemoteTier,
+    /// Endpoint(s) the publisher signed this index for. Readers accept the
+    /// index only at one of these URLs, so a compatible index cannot be
+    /// replayed at another prefix, even when both prefixes share a signer.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub endpoints: Vec<String>,
     pub publisher: PublisherMetadata,
     pub compatibility: super::Compatibility,
     pub units: Vec<RemoteUnit>,
@@ -205,6 +210,7 @@ impl IndexBody {
 
     pub fn validate_shape(&self) -> Result<()> {
         self.meta().validate_shape()?;
+        validate_endpoints(&self.endpoints)?;
         self.publisher.validate()?;
         self.compatibility.validate()?;
         self.validate_units()
@@ -401,6 +407,7 @@ pub struct PublisherReport {
     pub sequence: u64,
     pub body_sha256: String,
     pub tier: RemoteTier,
+    pub endpoints: Vec<String>,
     pub publisher: PublisherMetadata,
     pub compatibility: super::Compatibility,
 }
@@ -412,6 +419,7 @@ pub fn publisher_report(index: &SignedIndex) -> Result<Vec<u8>> {
         sequence: index.pointer.sequence,
         body_sha256: index.pointer.body_sha256.clone(),
         tier: index.body.tier,
+        endpoints: index.body.endpoints.clone(),
         publisher: index.body.publisher.clone(),
         compatibility: index.body.compatibility.clone(),
     };
@@ -530,10 +538,19 @@ fn finish_index(
     pointer: IndexPointer,
     body_bytes: &[u8],
     reader: RemoteTier,
+    endpoint: &str,
     now: u64,
 ) -> Result<SignedIndex> {
     let body = verify_body(&pointer, body_bytes, now)?;
     body.validate_reader(reader)?;
+    ensure!(
+        body.endpoints
+            .iter()
+            .any(|signed| super::same_endpoint(signed, endpoint)),
+        "remote index is signed for {} but this reader is configured for {endpoint}; \
+         configure the endpoint from the publisher handoff exactly",
+        body.endpoints.join(", ")
+    );
     Ok(SignedIndex {
         pointer,
         body,
@@ -541,12 +558,13 @@ fn finish_index(
     })
 }
 
-/// Parse and fully verify `index.json` + `indexes/<sha256>.json`.
+/// Parse and fully verify `index.json` + `indexes/<sha256>.json` for `endpoint`.
 pub fn verify_index(
     pointer_bytes: &[u8],
     body_bytes: &[u8],
     pinned_public_key: &str,
     reader: RemoteTier,
+    endpoint: &str,
     now: u64,
 ) -> Result<VerifiedIndex> {
     ensure!(
@@ -556,7 +574,7 @@ pub fn verify_index(
     let pointer: IndexPointer =
         serde_json::from_slice(pointer_bytes).context("parsing the remote index pointer")?;
     pointer.verify(pinned_public_key, now)?;
-    finish_index(pointer, body_bytes, reader, now)
+    finish_index(pointer, body_bytes, reader, endpoint, now)
 }
 
 /// Write a signed pointer/body pair into a local staging tree.
@@ -585,11 +603,12 @@ pub fn write_index_tree(root: &Path, index: &SignedIndex) -> Result<()> {
 }
 
 /// Read and verify a local staging tree (used by tests and the publisher's
-/// post-upload check).
+/// post-upload check). `endpoint` is the URL the tree is served at.
 pub fn read_index_tree(
     root: &Path,
     pinned_public_key: &str,
     reader: RemoteTier,
+    endpoint: &str,
     now: u64,
 ) -> Result<VerifiedIndex> {
     let pointer_bytes = read_capped(
@@ -606,7 +625,7 @@ pub fn read_index_tree(
         MAX_INDEX_BODY_BYTES,
         "index body",
     )?;
-    finish_index(pointer, &body_bytes, reader, now)
+    finish_index(pointer, &body_bytes, reader, endpoint, now)
 }
 
 fn signing_message(unsigned: &[u8]) -> Vec<u8> {
@@ -646,5 +665,50 @@ fn validate_window(created: u64, expires: u64) -> Result<()> {
         "remote index validity is {} seconds (cap {MAX_INDEX_VALIDITY_SECS})",
         expires - created
     );
+    Ok(())
+}
+
+/// How many endpoints one index may name: the storage URL and the reader URL.
+const MAX_INDEX_ENDPOINTS: usize = 2;
+const MAX_ENDPOINT_BYTES: usize = 4096;
+
+/// Validate the signed endpoint binding.
+///
+/// An empty list is refused: an index without an endpoint was published by an
+/// older release and cannot be bound to a prefix, so readers must ask for a
+/// re-publish instead of accepting an unbound index.
+///
+/// The URLs were validated by the publisher before signing; the shape check
+/// here is deliberately environment-independent (it does not re-run the AWS
+/// bucket-name rules, which depend on the reader's `AWS_ENDPOINT_URL_S3` and
+/// would reject a valid S3-compatible bucket from another host).
+fn validate_endpoints(endpoints: &[String]) -> Result<()> {
+    ensure!(
+        !endpoints.is_empty(),
+        "remote index has no signed endpoint; re-publish it with this release"
+    );
+    ensure!(
+        endpoints.len() <= MAX_INDEX_ENDPOINTS,
+        "remote index names {} endpoints (cap {MAX_INDEX_ENDPOINTS})",
+        endpoints.len()
+    );
+    let mut seen = std::collections::HashSet::with_capacity(endpoints.len());
+    for endpoint in endpoints {
+        super::validate::text(endpoint, "remote index endpoint", MAX_ENDPOINT_BYTES)?;
+        let lower = endpoint.to_ascii_lowercase();
+        let rest = lower
+            .strip_prefix("https://")
+            .or_else(|| lower.strip_prefix("s3://"))
+            .context("remote index endpoint must be an https:// or s3:// URL")?;
+        ensure!(
+            !rest.is_empty(),
+            "remote index endpoint {endpoint:?} has no host or bucket"
+        );
+        let key = endpoint.trim_end_matches('/');
+        ensure!(
+            seen.insert(key),
+            "duplicate remote index endpoint {endpoint:?}"
+        );
+    }
     Ok(())
 }

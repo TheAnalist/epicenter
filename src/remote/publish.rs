@@ -32,7 +32,12 @@ const MAX_PUBLISHER_KEY_BYTES: u64 = 1024;
 pub struct PublishRequest<'a> {
     pub store_root: &'a Path,
     pub cwd: &'a Path,
+    /// Storage endpoint the index is uploaded to (`s3://bucket/prefix`).
     pub url: &'a str,
+    /// Reader-facing endpoint printed in the handoff. It is signed into the
+    /// index together with `url`, so readers accept the index only at a URL
+    /// the publisher intended.
+    pub reader_url: &'a str,
     pub tier: RemoteTier,
     pub generation: Option<&'a str>,
     pub profile: Option<&'a str>,
@@ -116,6 +121,14 @@ pub fn publish(request: &PublishRequest<'_>) -> Result<PublishOutcome> {
         (1..=MAX_INDEX_VALIDITY_SECS).contains(&valid_secs),
         "index validity must be between 1 second and {MAX_INDEX_VALIDITY_SECS} seconds"
     );
+    let reader_url = settings::normalize_remote_url(request.reader_url)?;
+    // Sign both coordinates: the storage URL the publisher writes and the URL
+    // readers are told to fetch. A reader at any other prefix rejects the
+    // index even when the same signer publishes both prefixes.
+    let mut endpoints = vec![url.clone()];
+    if !super::same_endpoint(&url, &reader_url) {
+        endpoints.push(reader_url);
+    }
 
     let bucket = bucket_name(&url)?.to_string();
     let out_dir = match request.out_dir {
@@ -260,6 +273,7 @@ pub fn publish(request: &PublishRequest<'_>) -> Result<PublishOutcome> {
         created: now,
         expires: now.saturating_add(valid_secs),
         tier: request.tier,
+        endpoints,
         publisher: PublisherMetadata {
             tool: format!("epicenter-cli {}", env!("CARGO_PKG_VERSION")),
             source_commit: request.source_commit.to_string(),
@@ -274,7 +288,7 @@ pub fn publish(request: &PublishRequest<'_>) -> Result<PublishOutcome> {
 
     write_index_tree(&out_dir, &index)?;
     // Read our own output through the reader path before declaring success.
-    super::read_index_tree(&out_dir, &identity.public_key, request.tier, now)?;
+    super::read_index_tree(&out_dir, &identity.public_key, request.tier, &url, now)?;
     let uploads = upload_plan(&out_dir, &index)?;
 
     let blobs = uploads
@@ -333,9 +347,18 @@ fn key_path(state_dir: &Path, bucket: &str) -> PathBuf {
     state_dir.join(format!("publisher-{}.key", bucket_id(bucket)))
 }
 
-fn rotation_path(path: &Path) -> PathBuf {
+/// Staged candidate file for one rotation. The key ID is part of the name, so
+/// a concurrent rotation writes its own candidate instead of overwriting this
+/// one; `ed25519:<hex>` folds to a portable file-name suffix. A candidate left
+/// behind by a failed publish is inert: promotion only ever reads the path for
+/// its own key ID.
+fn rotation_path(path: &Path, key_id: &str) -> PathBuf {
+    let suffix: String = key_id
+        .chars()
+        .map(|ch| if ch.is_ascii_alphanumeric() { ch } else { '-' })
+        .collect();
     let mut staged = path.as_os_str().to_os_string();
-    staged.push(".next");
+    staged.push(format!(".next-{suffix}"));
     PathBuf::from(staged)
 }
 
@@ -356,7 +379,7 @@ fn resolve_identity(
              update the pin"
         );
         let mut identity = new_identity()?;
-        let staged = rotation_path(&path);
+        let staged = rotation_path(&path, &identity.key_id);
         write_key(&staged, &identity.key, true)?;
         let key_id = identity.key_id.clone();
         identity.rotation = Some(PendingRotation {
@@ -370,6 +393,18 @@ fn resolve_identity(
     match read_key(&path) {
         Ok(key) => {
             let identity = identity_from_key(key, false);
+            // A rotation can commit the remote pointer before the candidate is
+            // promoted locally. The candidate is the only copy of the key that
+            // signed that pointer, so an ordinary publish heals the split
+            // state instead of demanding another rotation and reader re-pin.
+            if let Some(current) = current_key_id
+                && identity.key_id != current
+                && expected_key_id.is_none_or(|expected| expected == current)
+                && let Some(recovered) = recover_interrupted_rotation(&path, current)?
+            {
+                validate_identity_pin(&recovered, &path, current_key_id, expected_key_id)?;
+                return Ok(recovered);
+            }
             validate_identity_pin(&identity, &path, current_key_id, expected_key_id)?;
             Ok(identity)
         }
@@ -457,6 +492,10 @@ fn new_identity() -> Result<PublisherIdentity> {
 
 fn read_key(path: &Path) -> Result<SigningKey> {
     let text = crate::util::read_private_text(path, MAX_PUBLISHER_KEY_BYTES)?;
+    parse_key(&text)
+}
+
+fn parse_key(text: &str) -> Result<SigningKey> {
     let bytes = crate::vault::hex_decode(text.trim(), "publisher private key")?;
     let seed: [u8; 32] = bytes
         .try_into()
@@ -495,15 +534,34 @@ fn write_key(path: &Path, key: &SigningKey, replace: bool) -> Result<bool> {
     created
 }
 
+/// Heal an interrupted `--rotate-key`: the remote pointer names `key_id`, so
+/// the staged candidate with that id is promoted if it is still present.
+/// Returns `None` when there is no candidate (the key is genuinely lost), and
+/// never touches the active key in that case.
+fn recover_interrupted_rotation(active: &Path, key_id: &str) -> Result<Option<PublisherIdentity>> {
+    let rotation = PendingRotation {
+        staged: rotation_path(active, key_id),
+        active: active.to_path_buf(),
+        key_id: key_id.to_string(),
+    };
+    if crate::util::probe_file(&rotation.staged, "staged publisher identity")?.is_none() {
+        return Ok(None);
+    }
+    promote_rotation(&rotation)?;
+    Ok(Some(identity_from_key(read_key(active)?, false)))
+}
+
 /// Promote a staged `--rotate-key` candidate after the remote pointer carries
-/// it. Renaming over the active key is atomic; if the staged file is already
-/// gone, the promotion happened earlier and only the identity is re-checked.
+/// it. The candidate bytes are read once: the identity checked here is exactly
+/// the bytes written to the active path, so nothing can swap the file between
+/// the check and the promotion. The write itself is atomic.
 fn promote_rotation(rotation: &PendingRotation) -> Result<()> {
     match fs::symlink_metadata(&rotation.staged) {
         Ok(meta) if meta.is_file() => {
             // Never install a candidate other than the one this pointer was
             // signed with; a replaced staged file must not hijack the identity.
-            let staged = identity_from_key(read_key(&rotation.staged)?, false);
+            let text = crate::util::read_private_text(&rotation.staged, MAX_PUBLISHER_KEY_BYTES)?;
+            let staged = identity_from_key(parse_key(&text)?, false);
             ensure!(
                 staged.key_id == rotation.key_id,
                 "staged publisher identity {} is {}, but the confirmed rotation signed with {}",
@@ -511,12 +569,16 @@ fn promote_rotation(rotation: &PendingRotation) -> Result<()> {
                 staged.key_id,
                 rotation.key_id
             );
-            crate::util::replace_file(&rotation.staged, &rotation.active).with_context(|| {
-                format!(
-                    "promoting staged publisher identity {}",
-                    rotation.staged.display()
-                )
-            })?;
+            crate::util::write_atomic_private(&rotation.active, text.as_bytes()).with_context(
+                || {
+                    format!(
+                        "promoting staged publisher identity {}",
+                        rotation.staged.display()
+                    )
+                },
+            )?;
+            // The promotion succeeded; the candidate is no longer needed.
+            let _ = fs::remove_file(&rotation.staged);
         }
         Ok(_) => anyhow::bail!(
             "staged publisher identity {} is not a regular file",
@@ -961,6 +1023,7 @@ mod tests {
         StoredUnit {
             generation: generation.to_string(),
             entry: vault::UnitEntry {
+                origin: None,
                 name: name.to_string(),
                 profile: "debug".to_string(),
                 memo: memo.to_string(),
@@ -1092,7 +1155,7 @@ mod tests {
         assert!(staged.created);
         assert_ne!(staged.key_id, active.key_id);
         assert_eq!(fs::read(&active_path)?, original);
-        assert!(rotation_path(&active_path).is_file());
+        assert!(rotation_path(&active_path, &staged.key_id).is_file());
 
         // Retrying the ordinary publish still signs with the active identity.
         let retry = resolve_identity(dir.path(), "bucket", Some(&active.key_id), None, false)?;
@@ -1102,7 +1165,7 @@ mod tests {
         // second call is a no-op that only verifies the active identity.
         let rotation = staged.rotation.as_ref().expect("staged rotation");
         promote_rotation(rotation)?;
-        assert!(!rotation_path(&active_path).exists());
+        assert!(!rotation_path(&active_path, &staged.key_id).exists());
         assert_ne!(fs::read(&active_path)?, original);
         promote_rotation(rotation)?;
         assert_eq!(
@@ -1123,11 +1186,216 @@ mod tests {
         // A different key at the staged path must never become the active
         // identity, even though the outcome believes the pointer confirmed it.
         let other = new_identity()?;
-        write_key(&rotation_path(&active_path), &other.key, true)?;
+        write_key(
+            &rotation_path(&active_path, &staged.key_id),
+            &other.key,
+            true,
+        )?;
         let err = promote_rotation(staged.rotation.as_ref().expect("staged rotation"))
             .expect_err("a replaced candidate must not be promoted");
         assert!(format!("{err:#}").contains("signed with"), "{err:#}");
         assert_eq!(fs::read(&active_path)?, original);
+        Ok(())
+    }
+
+    #[test]
+    fn concurrent_rotations_keep_their_own_candidates() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let active_path = key_path(dir.path(), "bucket");
+        let active = resolve_identity(dir.path(), "bucket", None, None, false)?;
+
+        let first = resolve_identity(dir.path(), "bucket", Some(&active.key_id), None, true)?;
+        let first_path = rotation_path(&active_path, &first.key_id);
+        let first_bytes = fs::read(&first_path)?;
+
+        // A second rotation stages its own candidate instead of clobbering the
+        // first, which may already be signed into a remote pointer.
+        let second = resolve_identity(dir.path(), "bucket", Some(&active.key_id), None, true)?;
+        assert_ne!(second.key_id, first.key_id);
+        assert!(rotation_path(&active_path, &second.key_id).is_file());
+        assert_eq!(
+            fs::read(&first_path)?,
+            first_bytes,
+            "the first candidate must survive the second rotation"
+        );
+
+        promote_rotation(first.rotation.as_ref().expect("staged rotation"))?;
+        assert_eq!(
+            fs::read(&active_path)?,
+            first_bytes,
+            "the promoted bytes are exactly the staged bytes"
+        );
+        assert!(!first_path.exists(), "the promoted candidate is consumed");
+        assert!(
+            rotation_path(&active_path, &second.key_id).is_file(),
+            "the other candidate is untouched"
+        );
+        assert_eq!(
+            identity_from_key(read_key(&active_path)?, false).key_id,
+            first.key_id
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn interrupted_rotation_is_recovered_by_the_next_publish() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let active_path = key_path(dir.path(), "bucket");
+        let active = resolve_identity(dir.path(), "bucket", None, None, false)?;
+        let staged = resolve_identity(dir.path(), "bucket", Some(&active.key_id), None, true)?;
+
+        // The pointer was committed with the candidate key, but the process
+        // stopped before promotion: the active key is still the old identity.
+        let recovered = resolve_identity(dir.path(), "bucket", Some(&staged.key_id), None, false)?;
+        assert_eq!(recovered.key_id, staged.key_id);
+        assert!(!recovered.created);
+        assert_eq!(
+            identity_from_key(read_key(&active_path)?, false).key_id,
+            staged.key_id,
+            "the candidate that signed the pointer becomes active"
+        );
+        assert!(!rotation_path(&active_path, &staged.key_id).exists());
+        Ok(())
+    }
+
+    #[test]
+    fn recovery_respects_an_explicit_pin() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let active_path = key_path(dir.path(), "bucket");
+        let active = resolve_identity(dir.path(), "bucket", None, None, false)?;
+        let original = fs::read(&active_path)?;
+        let staged = resolve_identity(dir.path(), "bucket", Some(&active.key_id), None, true)?;
+
+        let err = resolve_identity(
+            dir.path(),
+            "bucket",
+            Some(&staged.key_id),
+            Some(&active.key_id),
+            false,
+        )
+        .err()
+        .expect("the configured pin still names the old key");
+        assert!(format!("{err:#}").contains("existing index is signed by"));
+        assert_eq!(fs::read(&active_path)?, original, "no promotion happened");
+        assert!(rotation_path(&active_path, &staged.key_id).is_file());
+        Ok(())
+    }
+
+    #[test]
+    fn recovery_without_a_candidate_keeps_the_error() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let active_path = key_path(dir.path(), "bucket");
+        let active = resolve_identity(dir.path(), "bucket", None, None, false)?;
+        let original = fs::read(&active_path)?;
+
+        let err = resolve_identity(
+            dir.path(),
+            "bucket",
+            Some("ed25519:0000000000000000"),
+            None,
+            false,
+        )
+        .err()
+        .expect("a lost candidate cannot be recovered");
+        assert!(format!("{err:#}").contains("existing index is signed by"));
+        assert_eq!(fs::read(&active_path)?, original);
+        assert_eq!(
+            active.key_id,
+            identity_from_key(read_key(&active_path)?, false).key_id
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn recovery_refuses_a_replaced_candidate() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let active_path = key_path(dir.path(), "bucket");
+        let active = resolve_identity(dir.path(), "bucket", None, None, false)?;
+        let original = fs::read(&active_path)?;
+        let staged = resolve_identity(dir.path(), "bucket", Some(&active.key_id), None, true)?;
+
+        let other = new_identity()?;
+        write_key(
+            &rotation_path(&active_path, &staged.key_id),
+            &other.key,
+            true,
+        )?;
+        let err = resolve_identity(dir.path(), "bucket", Some(&staged.key_id), None, false)
+            .err()
+            .expect("a candidate with another key must not be promoted");
+        assert!(format!("{err:#}").contains("signed with"), "{err:#}");
+        assert_eq!(fs::read(&active_path)?, original);
+        Ok(())
+    }
+
+    #[test]
+    fn a_committed_rotation_pointer_is_recovered_on_retry() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let (store, lock_path) = store_fixture(temp.path())?;
+        let out_dir = temp.path().join("out");
+        let publisher_state = temp.path().join("publisher");
+        let base = || PublishRequest {
+            store_root: &store,
+            cwd: temp.path(),
+            url: "s3://bucket/prefix",
+            reader_url: "s3://bucket/prefix",
+            tier: RemoteTier::Libraries,
+            generation: Some("gen"),
+            profile: Some("debug"),
+            selector: None,
+            sequence: None,
+            current: None,
+            reset_sequence: false,
+            allow_staged_pointer: false,
+            valid_for: Duration::from_secs(3_600),
+            source_commit: "0123456789abcdef0123456789abcdef01234567",
+            ci_job: "ci/test",
+            notes: "",
+            expect_key_id: None,
+            rotate_key: false,
+            publisher_state: Some(&publisher_state),
+            out_dir: Some(&out_dir),
+            lockfile: Some(&lock_path),
+        };
+
+        let first = publish(&base())?;
+        let first_pointer = RemotePointer {
+            pointer: first.index.pointer().clone(),
+            etag: None,
+        };
+        let mut rotate = base();
+        rotate.current = Some(&first_pointer);
+        rotate.rotate_key = true;
+        let rotation = publish(&rotate)?;
+        let rotation_pointer = RemotePointer {
+            pointer: rotation.index.pointer().clone(),
+            etag: None,
+        };
+        let active_path = key_path(&publisher_state, "bucket");
+        assert_ne!(
+            identity_from_key(read_key(&active_path)?, false).key_id,
+            rotation_pointer.pointer.key_id,
+            "the crash window leaves the old key active"
+        );
+
+        // The upload committed the rotated pointer; the process died before
+        // promotion/state recording. A plain retry heals the split state.
+        let mut retry = base();
+        retry.current = Some(&rotation_pointer);
+        let recovered = publish(&retry)?;
+        assert_eq!(
+            recovered.index.pointer().key_id,
+            rotation_pointer.pointer.key_id
+        );
+        assert_eq!(recovered.index.pointer().sequence, 3);
+        assert_eq!(
+            identity_from_key(read_key(&active_path)?, false).key_id,
+            rotation_pointer.pointer.key_id
+        );
+        assert!(
+            !rotation_path(&active_path, &rotation_pointer.pointer.key_id).exists(),
+            "the recovered candidate is consumed"
+        );
         Ok(())
     }
 
@@ -1352,6 +1620,7 @@ mod tests {
             created: 1,
             updated: 1,
             units: vec![vault::UnitEntry {
+                origin: None,
                 name: name.to_string(),
                 profile: "debug".to_string(),
                 memo: "lib-serde".to_string(),
@@ -1388,6 +1657,7 @@ mod tests {
             store_root: &store,
             cwd: temp.path(),
             url: "s3://bucket/prefix",
+            reader_url: "https://cache.example/prefix",
             tier: RemoteTier::Libraries,
             generation: Some(generation),
             profile: Some("debug"),
@@ -1411,6 +1681,14 @@ mod tests {
         assert_eq!(first.files, 3);
         assert_eq!(first.index.pointer().sequence, 1);
         assert_eq!(
+            first.index.body().endpoints,
+            vec![
+                "s3://bucket/prefix".to_string(),
+                "https://cache.example/prefix".to_string()
+            ],
+            "the storage and reader endpoints are both signed"
+        );
+        assert_eq!(
             first.uploads.last().map(|upload| upload.key.as_str()),
             Some("index.json")
         );
@@ -1433,6 +1711,7 @@ mod tests {
             store_root: &store,
             cwd: temp.path(),
             url: "s3://bucket/prefix",
+            reader_url: "s3://bucket/prefix",
             tier: RemoteTier::Libraries,
             generation: Some("gen"),
             profile: Some("debug"),
@@ -1458,13 +1737,16 @@ mod tests {
             !active_path.exists(),
             "a rotation must not commit the active key before the pointer"
         );
-        let candidate = identity_from_key(read_key(&rotation_path(&active_path))?, true);
+        let candidate = identity_from_key(
+            read_key(&rotation_path(&active_path, &staged.index.pointer().key_id))?,
+            true,
+        );
         assert_eq!(staged.index.pointer().key_id, candidate.key_id);
         assert_eq!(staged.public_key, candidate.public_key);
 
         record_publish_state(&staged, None)?;
         assert!(active_path.is_file());
-        assert!(!rotation_path(&active_path).exists());
+        assert!(!rotation_path(&active_path, &candidate.key_id).exists());
         // A repeated finalize (for example after a state write retry) must not
         // promote again or rewrite the committed identity.
         let committed = fs::read(&active_path)?;
@@ -1494,6 +1776,7 @@ mod tests {
             store_root: &store,
             cwd: temp.path(),
             url: "s3://bucket/prefix",
+            reader_url: "s3://bucket/prefix",
             tier: RemoteTier::Libraries,
             generation: Some("gen"),
             profile: Some("debug"),
@@ -1514,7 +1797,10 @@ mod tests {
         };
         let staged = publish(&request)?;
         let active_path = key_path(&publisher_state, "bucket");
-        let candidate = identity_from_key(read_key(&rotation_path(&active_path))?, true);
+        let candidate = identity_from_key(
+            read_key(&rotation_path(&active_path, &staged.index.pointer().key_id))?,
+            true,
+        );
 
         // A checkpoint ahead of this publish makes the state write fail after
         // the pointer was confirmed and the candidate promoted.
@@ -1526,7 +1812,7 @@ mod tests {
         let err = record_publish_state(&staged, None).expect_err("state write must fail");
         assert!(format!("{err:#}").contains("older sequence"), "{err:#}");
         assert!(active_path.is_file());
-        assert!(!rotation_path(&active_path).exists());
+        assert!(!rotation_path(&active_path, &candidate.key_id).exists());
         assert_eq!(
             identity_from_key(read_key(&active_path)?, false).key_id,
             candidate.key_id

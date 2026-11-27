@@ -10,6 +10,25 @@ fn utc_stamp_is_correct_and_sortable() {
 }
 
 #[test]
+fn sweep_keeps_a_record_for_a_live_job_lock() -> Result<()> {
+    let work = tempfile::tempdir()?;
+    let job = work.path().join("busy");
+    fs::create_dir(&job)?;
+    crate::job::write_job_marker(&job)?;
+    crate::job::record_for_test(&job)?;
+    // The dir vanished (a crash between record and cleanup), but a new run
+    // with the same id already holds the lock.
+    fs::remove_dir_all(&job)?;
+    let _lock = crate::util::FileLock::acquire(&job_lock_path(work.path(), "busy"))?;
+    sweep_job_locks(work.path());
+    assert!(
+        work.path().join(".exec-busy.json").is_file(),
+        "a live job lock must protect its record from the sweep"
+    );
+    Ok(())
+}
+
+#[test]
 fn job_ids_are_path_safe() {
     assert_eq!(sanitize_job_id(" ci-1234_ok ").unwrap(), "ci-1234_ok");
     assert!(sanitize_job_id("").is_err());

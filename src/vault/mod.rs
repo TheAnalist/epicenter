@@ -60,7 +60,7 @@ pub use keys::PUBKEY_FILE;
 pub use layout::{
     drop_generation, generation_names, store_accepts_imports, sweep_store_debris, units_dir,
 };
-pub use manifest::{FileEntry, Manifest, UnitEntry};
+pub use manifest::{FileEntry, Manifest, UnitEntry, UnitOrigin};
 pub use overlap::{OverlapPackage, OverlapUnit, overlap};
 pub use restore::{RestoreReport, restore, restore_policy, restore_with};
 pub use verify::{VerifyReport, verify};

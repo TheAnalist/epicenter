@@ -87,6 +87,7 @@ pub(crate) fn synthetic_husk(root: &Path) -> Result<()> {
 
 pub(crate) fn overlap_unit(hash: &str, size: u64) -> UnitEntry {
     UnitEntry {
+        origin: None,
         name: format!("demo-{hash}"),
         profile: "debug".into(),
         memo: "lib-demo".into(),

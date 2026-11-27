@@ -13,7 +13,9 @@ use super::harvest::{make_read_only, set_stamp, sweep_staging};
 use super::layout::{
     GENERATION_MARKER, ensure_store_root, lock_generation, units_dir, write_marker,
 };
-use super::manifest::{FileEntry, Manifest, UnitEntry, load_manifest, save_manifest};
+use super::manifest::{
+    FileEntry, Manifest, UnitEntry, UnitOrigin, canonical_rel, load_manifest, save_manifest,
+};
 
 // ── remote import ───────────────────────────────────────────────────────────
 
@@ -64,14 +66,17 @@ pub struct ImportReport {
 /// the store read-only, preserves gzip objects under the local decoded-hash
 /// path, merges the manifest once and re-signs it with the local key.
 ///
-/// An existing identical unit is skipped. A conflicting local unit or a
+/// An existing identical unit keeps its files; a conflicting local unit or a
 /// destination already owned by another unit keeps the local copy and is
-/// reported as skipped; import never overwrites a local unit.
+/// reported as skipped. Import never overwrites a local unit. `origin` is the
+/// publisher that signed the index these units came from; it is recorded so a
+/// later key revocation can refuse to seed them locally.
 pub fn import_units(
     store_root: &Path,
     generation: &str,
     toolchain: &str,
     units: &[ImportUnit],
+    origin: Option<&UnitOrigin>,
 ) -> Result<ImportReport> {
     util::validate_component(generation, "generation")?;
     if units.is_empty() {
@@ -123,13 +128,23 @@ pub fn import_units(
         .collect();
     let mut report = ImportReport::default();
     let mut renamed: Vec<PathBuf> = Vec::new();
+    let mut provenance_changed = false;
 
     let result = (|| -> Result<()> {
         for unit in units {
-            let entry = import_entry(unit)?;
+            let entry = import_entry(unit, origin)?;
 
             if let Some(&slot) = index.get(&unit_identity(&unit.name)) {
                 if same_import_unit(&manifest.units[slot], &entry) {
+                    // Identical bytes signed by the current publisher: refresh
+                    // a stale remote origin without rewriting any file. A
+                    // locally harvested entry (origin `None`) keeps the
+                    // stronger local provenance.
+                    let existing = &mut manifest.units[slot];
+                    if existing.origin.is_some() && existing.origin != entry.origin {
+                        existing.origin = entry.origin.clone();
+                        provenance_changed = true;
+                    }
                     report.skipped += 1;
                 } else {
                     eprintln!(
@@ -234,7 +249,7 @@ pub fn import_units(
             manifest.units.push(entry);
         }
 
-        if report.stored > 0 {
+        if report.stored > 0 || provenance_changed {
             manifest.units.sort_by(|a, b| {
                 (a.profile.as_str(), a.name.as_str()).cmp(&(b.profile.as_str(), b.name.as_str()))
             });
@@ -263,11 +278,14 @@ pub fn import_units(
 
 /// Units that are not in the target generation yet. A same-name entry counts
 /// as present even when its content differs: import keeps the local copy, so
-/// there is nothing to fetch for it.
+/// there is nothing to fetch for it. An entry imported under another publisher
+/// key counts as missing even when its content matches, so import can
+/// re-endorse it under the current key; restore never seeds it otherwise.
 pub fn missing_import_units(
     store_root: &Path,
     generation: &str,
     units: &[ImportUnit],
+    origin: Option<&UnitOrigin>,
 ) -> Result<Vec<usize>> {
     if units.is_empty() || !store_root.exists() {
         return Ok((0..units.len()).collect());
@@ -278,6 +296,11 @@ pub fn missing_import_units(
     let present: std::collections::HashSet<&str> = manifest
         .units
         .iter()
+        .filter(|entry| match (&entry.origin, origin) {
+            (Some(existing), Some(incoming)) => existing.key_id == incoming.key_id,
+            // Local harvest has no origin; the local unit is authoritative.
+            (None, _) | (_, None) => true,
+        })
         .map(|entry| entry.name.as_str())
         .collect();
     Ok(units
@@ -288,7 +311,7 @@ pub fn missing_import_units(
         .collect())
 }
 
-fn import_entry(unit: &ImportUnit) -> Result<UnitEntry> {
+fn import_entry(unit: &ImportUnit, origin: Option<&UnitOrigin>) -> Result<UnitEntry> {
     let mut entry = UnitEntry {
         name: unit.name.clone(),
         profile: unit.profile.clone(),
@@ -297,6 +320,7 @@ fn import_entry(unit: &ImportUnit) -> Result<UnitEntry> {
         version: unit.version.clone(),
         stamp: unit.stamp,
         layout: Some(unit.layout),
+        origin: origin.cloned(),
         files: Vec::with_capacity(unit.files.len()),
     };
     for file in &unit.files {
@@ -306,8 +330,10 @@ fn import_entry(unit: &ImportUnit) -> Result<UnitEntry> {
             file.path
         );
         entry.files.push(FileEntry {
-            path: file.path.clone(),
-            dest: file.dest.clone(),
+            // Store the canonical spelling the file was staged under, so the
+            // recorded path and the store agree byte for byte.
+            path: canonical_rel(&file.path, "import file path")?,
+            dest: canonical_rel(&file.dest, "import destination path")?,
             size: file.size,
             sha256: file.sha256.clone(),
             role: file.role.clone(),
@@ -453,6 +479,13 @@ mod tests {
     use super::*;
     use sha2::{Digest, Sha256};
 
+    fn origin(key_id: &str) -> UnitOrigin {
+        UnitOrigin {
+            endpoint: "https://cache.example/root".into(),
+            key_id: key_id.into(),
+        }
+    }
+
     fn raw_unit(
         name: &str,
         memo: &str,
@@ -492,7 +525,7 @@ mod tests {
             b"first",
             source.path(),
         )?;
-        import_units(store.path(), "generation", "test", &[first])?;
+        import_units(store.path(), "generation", "test", &[first], None)?;
 
         let units_root = units_dir(store.path(), "generation");
         fs::write(units_root.join("second-0000000000000002"), b"occupied")?;
@@ -503,7 +536,7 @@ mod tests {
             b"second",
             source.path(),
         )?;
-        assert!(import_units(store.path(), "generation", "test", &[second]).is_err());
+        assert!(import_units(store.path(), "generation", "test", &[second], None).is_err());
 
         let leftovers: Vec<_> = fs::read_dir(&units_root)?
             .flatten()
@@ -525,7 +558,7 @@ mod tests {
             b"local",
             source.path(),
         )?;
-        import_units(store.path(), "generation", "test", &[local])?;
+        import_units(store.path(), "generation", "test", &[local], None)?;
 
         let remote = raw_unit(
             "demo-0000000000000001",
@@ -534,13 +567,202 @@ mod tests {
             b"remote",
             source.path(),
         )?;
-        let report = import_units(store.path(), "generation", "test", &[remote])?;
+        let report = import_units(store.path(), "generation", "test", &[remote], None)?;
         assert_eq!(report.stored, 0);
         assert_eq!(report.skipped, 1);
 
         let manifest = load_manifest(store.path(), "generation")?.expect("manifest");
         assert_eq!(manifest.units.len(), 1);
         assert_eq!(manifest.units[0].name, "Demo-0000000000000001");
+        Ok(())
+    }
+
+    #[test]
+    fn imported_paths_are_stored_in_canonical_form() -> Result<()> {
+        let store = tempfile::tempdir()?;
+        let source = tempfile::tempdir()?;
+        let body = b"demo";
+        let file = source.path().join("lib-demo");
+        fs::write(&file, body)?;
+        let unit = ImportUnit {
+            name: "demo-0000000000000001".into(),
+            profile: "debug".into(),
+            memo: "lib-demo".into(),
+            hash: "aabbccddeeff0011".into(),
+            version: None,
+            stamp: now_secs(),
+            layout: fingerprint::UnitLayout::Classic,
+            files: vec![ImportFile {
+                path: "deps\\lib-demo.rlib".into(),
+                dest: ".fingerprint\\demo-0000000000000001\\lib-demo".into(),
+                size: body.len() as u64,
+                sha256: crate::vault::hex_encode(&Sha256::digest(body)),
+                role: "artifact".into(),
+                source: ImportSource::Raw(file),
+            }],
+        };
+        import_units(store.path(), "generation", "test", &[unit], None)?;
+
+        let manifest = load_manifest(store.path(), "generation")?.expect("manifest");
+        let unit = &manifest.units[0];
+        let entry = &unit.files[0];
+        assert_eq!(entry.path, "deps/lib-demo.rlib");
+        assert_eq!(entry.dest, ".fingerprint/demo-0000000000000001/lib-demo");
+        assert!(
+            units_dir(store.path(), "generation")
+                .join(&unit.name)
+                .join(&entry.path)
+                .is_file(),
+            "the stored file must live at the recorded path"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn import_records_the_signing_publisher() -> Result<()> {
+        let store = tempfile::tempdir()?;
+        let source = tempfile::tempdir()?;
+        let unit = raw_unit(
+            "demo-0000000000000001",
+            "lib-demo",
+            "deps/libdemo",
+            b"demo",
+            source.path(),
+        )?;
+        let signed_by = origin("ed25519:0123456789abcdef");
+        import_units(
+            store.path(),
+            "generation",
+            "test",
+            &[unit],
+            Some(&signed_by),
+        )?;
+
+        let manifest = load_manifest(store.path(), "generation")?.expect("manifest");
+        assert_eq!(manifest.units[0].origin.as_ref(), Some(&signed_by));
+        Ok(())
+    }
+
+    #[test]
+    fn identical_content_is_reendorsed_under_a_new_key() -> Result<()> {
+        let store = tempfile::tempdir()?;
+        let source = tempfile::tempdir()?;
+        let unit = raw_unit(
+            "demo-0000000000000001",
+            "lib-demo",
+            "deps/libdemo",
+            b"demo",
+            source.path(),
+        )?;
+        let old = origin("ed25519:0123456789abcdef");
+        let new = origin("ed25519:fedcba9876543210");
+        import_units(store.path(), "generation", "test", &[unit], Some(&old))?;
+        let before = load_manifest(store.path(), "generation")?.expect("manifest");
+
+        let unit = raw_unit(
+            "demo-0000000000000001",
+            "lib-demo",
+            "deps/libdemo",
+            b"demo",
+            source.path(),
+        )?;
+        // `raw_unit` derives the stamp from the clock; reuse the stored unit so
+        // the content comparison sees identical metadata.
+        let unit = ImportUnit {
+            stamp: before.units[0].stamp,
+            ..unit
+        };
+        let report = import_units(store.path(), "generation", "test", &[unit], Some(&new))?;
+        assert_eq!(report.stored, 0, "identical bytes are not rewritten");
+        assert_eq!(report.skipped, 1);
+        let manifest = load_manifest(store.path(), "generation")?.expect("manifest");
+        assert_eq!(
+            manifest.units[0].origin.as_ref(),
+            Some(&new),
+            "the current publisher re-endorses the same content"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn local_origin_survives_a_remote_import() -> Result<()> {
+        let store = tempfile::tempdir()?;
+        let source = tempfile::tempdir()?;
+        let unit = raw_unit(
+            "demo-0000000000000001",
+            "lib-demo",
+            "deps/libdemo",
+            b"demo",
+            source.path(),
+        )?;
+        import_units(store.path(), "generation", "test", &[unit], None)?;
+
+        let unit = raw_unit(
+            "demo-0000000000000001",
+            "lib-demo",
+            "deps/libdemo",
+            b"demo",
+            source.path(),
+        )?;
+        let before = load_manifest(store.path(), "generation")?.expect("manifest");
+        let unit = ImportUnit {
+            stamp: before.units[0].stamp,
+            ..unit
+        };
+        import_units(
+            store.path(),
+            "generation",
+            "test",
+            &[unit],
+            Some(&origin("ed25519:0123456789abcdef")),
+        )?;
+        let manifest = load_manifest(store.path(), "generation")?.expect("manifest");
+        assert_eq!(
+            manifest.units[0].origin, None,
+            "a locally harvested unit keeps its stronger provenance"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn foreign_origin_counts_as_missing_for_reimport() -> Result<()> {
+        let store = tempfile::tempdir()?;
+        let source = tempfile::tempdir()?;
+        let unit = raw_unit(
+            "demo-0000000000000001",
+            "lib-demo",
+            "deps/libdemo",
+            b"demo",
+            source.path(),
+        )?;
+        let old = origin("ed25519:0123456789abcdef");
+        let new = origin("ed25519:fedcba9876543210");
+        import_units(store.path(), "generation", "test", &[unit], Some(&old))?;
+
+        let unit = raw_unit(
+            "demo-0000000000000001",
+            "lib-demo",
+            "deps/libdemo",
+            b"demo",
+            source.path(),
+        )?;
+        assert_eq!(
+            missing_import_units(store.path(), "generation", &[unit], Some(&new))?,
+            vec![0],
+            "re-import is needed to re-endorse under the current pin"
+        );
+
+        let unit = raw_unit(
+            "demo-0000000000000001",
+            "lib-demo",
+            "deps/libdemo",
+            b"demo",
+            source.path(),
+        )?;
+        assert!(
+            missing_import_units(store.path(), "generation", &[unit], Some(&old))?.is_empty(),
+            "the same publisher already supplied this unit"
+        );
         Ok(())
     }
 }

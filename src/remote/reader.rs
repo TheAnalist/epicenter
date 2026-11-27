@@ -162,11 +162,17 @@ pub fn fetch_and_import(request: &FetchRequest<'_>) -> Result<FetchReport> {
         }
     };
 
+    let endpoint = request
+        .remote
+        .url
+        .as_deref()
+        .context("remote is enabled without an endpoint")?;
     let index = match verify_index(
         &pointer_bytes,
         &body_bytes,
         pinned,
         request.remote.tier,
+        endpoint,
         request.now,
     ) {
         Ok(index) => index,
@@ -214,13 +220,19 @@ pub fn fetch_and_import(request: &FetchRequest<'_>) -> Result<FetchReport> {
     let toolchain = format!("rustc {} ({})", local.rustc.release, local.rustc.commit);
     let all_imports = build_imports(&candidates, &cache)?;
 
+    // Record who signed these bytes. A later pin change makes entries whose
+    // origin key is not the new pin non-seedable from the local vault.
+    let origin = vault::UnitOrigin {
+        endpoint: endpoint.to_string(),
+        key_id: pointer.key_id.clone(),
+    };
     let main_writable = vault::store_accepts_imports(request.store_root);
     let target = if !main_writable {
         &cache_store_root
     } else {
         request.store_root
     };
-    let missing = vault::missing_import_units(target, &generation, &all_imports)?;
+    let missing = vault::missing_import_units(target, &generation, &all_imports, Some(&origin))?;
     if !main_writable {
         report.cache_store = Some(cache_store_root.clone());
     }
@@ -304,12 +316,17 @@ pub fn fetch_and_import(request: &FetchRequest<'_>) -> Result<FetchReport> {
             // The watermark is already durable, and the replay lock is still held.
             cache.install_pointer(&pointer_bytes)?;
 
-            match vault::import_units(target, &generation, &toolchain, &imports) {
+            match vault::import_units(target, &generation, &toolchain, &imports, Some(&origin)) {
                 Ok(imported) => Ok((imported, !main_writable)),
 
                 Err(err) if !main_writable && vault::store_accepts_imports(&cache_store_root) => {
-                    match vault::import_units(&cache_store_root, &generation, &toolchain, &imports)
-                    {
+                    match vault::import_units(
+                        &cache_store_root,
+                        &generation,
+                        &toolchain,
+                        &imports,
+                        Some(&origin),
+                    ) {
                         Ok(imported) => {
                             report.warning =
                                 Some(format!("store import failed, used cache: {err:#}"));

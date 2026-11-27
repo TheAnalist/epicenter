@@ -67,6 +67,7 @@ pub(super) fn cmd_publish(args: &PublishArgs, settings: &settings::Settings) -> 
         store_root: &store_root,
         cwd: &cwd,
         url: &url,
+        reader_url: &reader_url,
         tier,
         generation: args.generation.as_deref(),
         profile: args.profile.as_deref(),
@@ -93,6 +94,9 @@ pub(super) fn cmd_publish(args: &PublishArgs, settings: &settings::Settings) -> 
     };
     println!("{}", util::heading(heading));
     println!("  {} {}", label("endpoint"), outcome.url);
+    if !remote::same_endpoint(&reader_url, &outcome.url) {
+        println!("  {} {}", label("readers"), reader_url);
+    }
     println!("  {} {}", label("tier"), outcome.tier.as_str());
     println!("  {} {}", label("generation"), outcome.generation);
     println!(
@@ -500,6 +504,7 @@ pub(super) fn cmd_restore(
         None,
         dry_run,
         link,
+        remote.and_then(|policy| policy.key_id.as_deref()),
     )?;
     if let Some(cache_store) = remote_fetch
         .as_ref()
@@ -515,6 +520,7 @@ pub(super) fn cmd_restore(
             None,
             dry_run,
             link,
+            remote.and_then(|policy| policy.key_id.as_deref()),
         )?;
         report.merge_secondary(overlay);
         report.note = None;
@@ -550,6 +556,13 @@ pub(super) fn cmd_restore(
             "  {} {} file(s) left untouched",
             label("existing"),
             report.files_existing
+        );
+    }
+    if report.units_revoked > 0 {
+        println!(
+            "  {} {} unit(s) imported under a publisher key that is no longer pinned — skipped",
+            label("revoked"),
+            report.units_revoked
         );
     }
     if report.errors > 0 {
@@ -609,6 +622,7 @@ mod tests {
             store_root: store,
             cwd,
             url,
+            reader_url: url,
             tier: settings::RemoteTier::Libraries,
             generation: Some("gen"),
             profile: None,

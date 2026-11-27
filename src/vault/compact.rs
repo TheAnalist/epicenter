@@ -256,6 +256,9 @@ pub fn compact(
                 report.already_shared += 1;
                 continue;
             }
+            // Capture the pre-replacement link count: after the swap the path
+            // names the canonical inode, whose count is already incremented.
+            let dup_links = link_count(&duplicate, &dup_meta);
             #[cfg(unix)]
             {
                 use std::os::unix::fs::MetadataExt;
@@ -280,8 +283,9 @@ pub fn compact(
             }
             match dup_id {
                 Some(id) => {
-                    let links = link_count(&duplicate, &dup_meta);
-                    let entry = reclaimed.entry(id).or_insert((dup_meta.len(), links, 0));
+                    let entry = reclaimed
+                        .entry(id)
+                        .or_insert((dup_meta.len(), dup_links, 0));
                     entry.2 += 1;
                 }
                 // No stable identity on this platform: treat each path as its
@@ -315,11 +319,35 @@ fn link_replace(canonical: &Path, duplicate: &Path) -> Result<()> {
     let parent = duplicate
         .parent()
         .with_context(|| format!("{} has no parent", duplicate.display()))?;
+    // Windows MoveFileEx cannot replace a read-only destination. Store files
+    // are read-only, so clear that attribute first; the replacement inode is
+    // the canonical (still read-only) file.
+    #[cfg(windows)]
+    let was_readonly = {
+        let meta = fs::metadata(duplicate)
+            .with_context(|| format!("inspecting {}", duplicate.display()))?;
+        let readonly = meta.permissions().readonly();
+        if readonly {
+            let mut permissions = meta.permissions();
+            permissions.set_readonly(false);
+            fs::set_permissions(duplicate, permissions)
+                .with_context(|| format!("clearing read-only on {}", duplicate.display()))?;
+        }
+        readonly
+    };
     let temp = util::link_temp(canonical, parent, "compact")?;
     match util::replace_file(&temp, duplicate) {
         Ok(()) => Ok(()),
         Err(err) => {
             let _ = fs::remove_file(&temp);
+            #[cfg(windows)]
+            if was_readonly {
+                if let Ok(meta) = fs::metadata(duplicate) {
+                    let mut permissions = meta.permissions();
+                    permissions.set_readonly(true);
+                    let _ = fs::set_permissions(duplicate, permissions);
+                }
+            }
             Err(err).with_context(|| {
                 format!("linking {} -> {}", canonical.display(), duplicate.display())
             })

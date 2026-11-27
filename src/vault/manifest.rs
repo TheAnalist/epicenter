@@ -4,7 +4,7 @@ use std::fs;
 use std::io::Write;
 use std::path::Path;
 
-use anyhow::{Context, Result};
+use anyhow::{Context, Result, ensure};
 use ed25519_dalek::{Signature, Signer, SigningKey};
 use serde::{Deserialize, Serialize};
 
@@ -71,7 +71,45 @@ pub struct UnitEntry {
     /// before the new layout; inferred from the destinations when missing.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub layout: Option<fingerprint::UnitLayout>,
+    /// Remote publisher that supplied these bytes. `None` means the unit was
+    /// harvested on this host. Restore never seeds an entry whose origin key
+    /// is not the currently pinned publisher key.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub origin: Option<UnitOrigin>,
     pub files: Vec<FileEntry>,
+}
+
+/// The remote publisher an imported unit came from.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct UnitOrigin {
+    /// Reader endpoint the index was fetched from.
+    pub endpoint: String,
+    /// Publisher key id (`ed25519:<16 hex>`) that signed that index.
+    pub key_id: String,
+}
+
+impl UnitOrigin {
+    pub(crate) fn validate(&self) -> Result<()> {
+        ensure!(
+            !self.endpoint.is_empty()
+                && self.endpoint.len() <= 4096
+                && !self
+                    .endpoint
+                    .chars()
+                    .any(|ch| ch.is_control() || ch.is_whitespace() || util::is_unsafe_format(ch)),
+            "invalid remote endpoint in a stored unit origin"
+        );
+        let hex = self
+            .key_id
+            .strip_prefix("ed25519:")
+            .context("stored unit origin key id must start with `ed25519:`")?;
+        ensure!(
+            hex.len() == 16 && hex.bytes().all(|byte| byte.is_ascii_hexdigit()),
+            "stored unit origin has an invalid publisher key id"
+        );
+        Ok(())
+    }
 }
 
 impl UnitEntry {
@@ -116,6 +154,15 @@ pub struct FileEntry {
     pub object: Option<String>,
 }
 
+/// Canonical spelling of a validated relative path: `/` separators on every
+/// platform, so the manifest records the same path the file is written under
+/// (writers stage through [`util::validate_rel`], which accepts either
+/// separator).
+pub(crate) fn canonical_rel(value: &str, what: &str) -> Result<String> {
+    let rel = util::validate_rel(value, what)?;
+    Ok(rel.to_string_lossy().replace('\\', "/"))
+}
+
 impl UnitEntry {
     /// Reject every path that could escape the store or the view.
     pub(crate) fn validate(&self) -> Result<()> {
@@ -137,10 +184,15 @@ impl UnitEntry {
             }
         }
         let mut paths = std::collections::HashSet::with_capacity(self.files.len());
+        if let Some(origin) = &self.origin {
+            origin.validate()?;
+        }
         for file in &self.files {
-            util::validate_rel(&file.path, "stored file path")?;
-            util::validate_rel(&file.dest, "destination path")?;
-            if !paths.insert(file.path.to_lowercase()) {
+            // Key the duplicate check on the path the file is actually written
+            // under, not its spelling: `deps/x` and `deps\x` are one file.
+            let path = canonical_rel(&file.path, "stored file path")?;
+            canonical_rel(&file.dest, "destination path")?;
+            if !paths.insert(path.to_lowercase()) {
                 anyhow::bail!(
                     "duplicate case-insensitive file path {:?} in unit {}",
                     file.path,
@@ -460,6 +512,7 @@ mod tests {
 
     fn sample_unit(name: &str) -> UnitEntry {
         UnitEntry {
+            origin: None,
             name: name.into(),
             profile: "debug".into(),
             memo: "lib-demo".into(),
@@ -547,6 +600,47 @@ mod tests {
         let err = verify_manifest_trust(store.path(), &manifest, &path, true)
             .expect_err("a MAC-only foreign manifest must be refused");
         assert!(format!("{err:#}").contains("Ed25519"));
+        Ok(())
+    }
+
+    fn file(path: &str) -> FileEntry {
+        FileEntry {
+            path: path.into(),
+            dest: "deps/libdemo.rlib".into(),
+            size: 1,
+            sha256: String::new(),
+            role: "artifact".into(),
+            object: None,
+        }
+    }
+
+    #[test]
+    fn separator_spelling_cannot_hide_a_duplicate_file() {
+        // Both spellings stage to the same path; accepting both would leave
+        // one file and two manifest entries pointing at different bytes.
+        let mut unit = sample_unit("demo-0123456789abcdef");
+        unit.files = vec![file("deps/libdemo.rlib"), file("DEPS\\LibDemo.RLIB")];
+        let err = unit.validate().expect_err("one destination, two spellings");
+        assert!(
+            format!("{err:#}").contains("duplicate"),
+            "unexpected error: {err:#}"
+        );
+    }
+
+    #[test]
+    fn canonical_spelling_is_slash_separated() -> Result<()> {
+        assert_eq!(
+            canonical_rel("deps\\libdemo.rlib", "path")?,
+            "deps/libdemo.rlib"
+        );
+        assert_eq!(
+            canonical_rel("deps/libdemo.rlib", "path")?,
+            "deps/libdemo.rlib"
+        );
+
+        let mut unit = sample_unit("demo-0123456789abcdef");
+        unit.files = vec![file("deps/libdemo.rlib"), file("deps/libdemo.rmeta")];
+        unit.validate()?;
         Ok(())
     }
 }
