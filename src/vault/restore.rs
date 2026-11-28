@@ -619,7 +619,9 @@ pub fn restore_with(
     // Cleanup first so a re-trusted provider whose destination lost revoked
     // bytes is restored below instead of being reported as already fresh.
     let mut removed: std::collections::HashSet<String> = std::collections::HashSet::new();
-    if !dry_run {
+    // Dry runs perform the same content checks but record what a real run
+    // would remove instead of unlinking.
+    {
         for entry in &revoked {
             for file in &entry.files {
                 remove_revoked_artifact(
@@ -632,6 +634,7 @@ pub fn restore_with(
                     },
                     &protected,
                     &mut removed,
+                    dry_run,
                     &mut report,
                 );
             }
@@ -648,12 +651,20 @@ pub fn restore_with(
                     },
                     &protected,
                     &mut removed,
+                    dry_run,
                     &mut report,
                 );
             }
         }
         for (_, entry) in &eligible {
-            remove_superseded_artifacts(view_root, entry, &protected, &mut removed, &mut report);
+            remove_superseded_artifacts(
+                view_root,
+                entry,
+                &protected,
+                &mut removed,
+                dry_run,
+                &mut report,
+            );
         }
     }
 
@@ -664,13 +675,10 @@ pub fn restore_with(
             .files
             .iter()
             .any(|file| removed.contains(&dest_key(entry, file)));
-        // A dry run must not claim a unit is current when a real run would
-        // first drop recorded replacement history.
-        let pending_cleanup = !entry.superseded.is_empty() && dry_run;
         // A fresh memo only proves the files already present in the view. If
         // the vault lost one of the recorded sources, restoring the unit must
         // still happen so the missing files are reported and the rest landed.
-        if !stale && !pending_cleanup && memo_can_skip(view_root, &units, &generation_root, entry) {
+        if !stale && memo_can_skip(view_root, &units, &generation_root, entry) {
             report.units_already += 1;
             continue;
         }
@@ -760,6 +768,7 @@ fn remove_revoked_artifact(
     file: RecordedFile<'_>,
     protected: &std::collections::HashMap<String, std::collections::HashSet<String>>,
     removed: &mut std::collections::HashSet<String>,
+    dry_run: bool,
     report: &mut RestoreReport,
 ) {
     let key = dest_key_with(&entry.profile, file.dest, cfg!(windows));
@@ -778,6 +787,10 @@ fn remove_revoked_artifact(
         return;
     }
     if !util::sha256_file(&dst).is_ok_and(|found| found == file.sha256) {
+        return;
+    }
+    if dry_run {
+        removed.insert(key);
         return;
     }
     match util::remove_file(view_root, &dst) {
@@ -806,6 +819,7 @@ fn remove_superseded_artifacts(
     entry: &UnitEntry,
     protected: &std::collections::HashMap<String, std::collections::HashSet<String>>,
     removed: &mut std::collections::HashSet<String>,
+    dry_run: bool,
     report: &mut RestoreReport,
 ) {
     for old in &entry.superseded {
@@ -825,6 +839,10 @@ fn remove_superseded_artifacts(
             continue;
         }
         if !util::sha256_file(&dst).is_ok_and(|found| found == old.sha256) {
+            continue;
+        }
+        if dry_run {
+            removed.insert(key);
             continue;
         }
         match util::remove_file(view_root, &dst) {
@@ -1401,7 +1419,14 @@ mod tests {
         }
         let mut removed = std::collections::HashSet::new();
         let mut report = RestoreReport::default();
-        remove_superseded_artifacts(view.path(), &entry, &protected, &mut removed, &mut report);
+        remove_superseded_artifacts(
+            view.path(),
+            &entry,
+            &protected,
+            &mut removed,
+            false,
+            &mut report,
+        );
         assert!(removed.contains(&dest_key(&entry, &entry.files[0])));
         assert!(!dst.exists(), "the replaced key's bytes are gone");
         assert_eq!(report.fatal_errors, 0);
@@ -1435,6 +1460,7 @@ mod tests {
             },
             &protected,
             &mut removed,
+            false,
             &mut report,
         );
         assert!(removed.contains(&key));
@@ -1458,10 +1484,41 @@ mod tests {
             },
             &protected,
             &mut removed,
+            false,
             &mut report,
         );
         assert!(removed.is_empty());
         assert!(dst.exists());
+        Ok(())
+    }
+
+    #[test]
+    fn dry_run_records_revoked_bytes_without_deleting() -> Result<()> {
+        let view = tempfile::tempdir()?;
+        let dst = view.path().join("debug").join("deps").join("demo.rlib");
+        std::fs::create_dir_all(dst.parent().unwrap())?;
+        std::fs::write(&dst, b"revoked bytes")?;
+        let hash = util::sha256_file(&dst)?;
+        let entry = unit("demo-0000000000000001", Vec::new());
+        let key = dest_key_with("debug", "deps/demo.rlib", cfg!(windows));
+        let mut removed = std::collections::HashSet::new();
+        let mut report = RestoreReport::default();
+        remove_revoked_artifact(
+            view.path(),
+            &entry,
+            RecordedFile {
+                dest: "deps/demo.rlib",
+                size: 13,
+                sha256: &hash,
+            },
+            &std::collections::HashMap::new(),
+            &mut removed,
+            true,
+            &mut report,
+        );
+        assert!(removed.contains(&key));
+        assert!(dst.exists(), "a dry run does not unlink");
+        assert_eq!(report.fatal_errors, 0);
         Ok(())
     }
 
