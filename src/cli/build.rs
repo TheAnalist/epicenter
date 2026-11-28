@@ -5,7 +5,7 @@ use std::time::SystemTime;
 use anyhow::{Context, Result};
 
 use epicenter_cli::util::metadata_nofollow;
-use epicenter_cli::{config, doctor, exec, prune, settings, status, util, vault};
+use epicenter_cli::{config, doctor, exec, job, prune, settings, status, util, vault};
 
 use super::args::{CompactArgs, DoctorArgs, OverlapArgs, PruneArgs, StatusArgs};
 
@@ -533,7 +533,7 @@ pub(super) fn cmd_exec(
                 base.join(expanded)
             }
         }
-        None => exec::work_root(&root),
+        None => job::work_root(&root),
     };
     let opts = exec::Options {
         job_id: id,

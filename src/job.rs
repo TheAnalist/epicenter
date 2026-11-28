@@ -7,6 +7,7 @@
 //! directory someone else handed it.
 
 use std::path::{Path, PathBuf};
+use std::sync::OnceLock;
 use std::time::{SystemTime, UNIX_EPOCH};
 use std::{fs, io};
 
@@ -20,6 +21,25 @@ use crate::util::{self, metadata_nofollow};
 /// primary guard.
 pub const JOB_MARKER: &str = ".epicenter-job";
 pub(crate) const JOB_MARKER_VERSION: &str = "epicenter-job-v1";
+
+static WORK_ROOT_OVERRIDE: OnceLock<PathBuf> = OnceLock::new();
+
+/// Install the CLI's resolved work root once per process. Callers that use
+/// the library directly still get the legacy build-sibling fallback.
+pub fn set_work_root_override(path: PathBuf) -> Result<()> {
+    WORK_ROOT_OVERRIDE
+        .set(path)
+        .map_err(|_| anyhow::anyhow!("work root override is already installed"))
+}
+
+/// The local per-VM work root: explicit policy override when installed, else
+/// the legacy build sibling for library/test callers.
+pub fn work_root(build_root: &Path) -> PathBuf {
+    WORK_ROOT_OVERRIDE
+        .get()
+        .cloned()
+        .unwrap_or_else(|| build_root.parent().unwrap_or(build_root).join("work"))
+}
 
 fn job_marker_path(work_dir: &Path) -> PathBuf {
     work_dir.join(JOB_MARKER)

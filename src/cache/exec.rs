@@ -18,7 +18,6 @@ use std::fs;
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::process::ExitStatus;
-use std::sync::OnceLock;
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
 use anyhow::{Context, Result, bail};
@@ -38,25 +37,7 @@ pub(crate) use crate::job::{
 };
 #[cfg(test)]
 pub(crate) use crate::job::{JOB_MARKER_VERSION, record_for_test};
-
-static WORK_ROOT_OVERRIDE: OnceLock<PathBuf> = OnceLock::new();
-
-/// Install the CLI's resolved work root once per process. Callers that use
-/// the library directly still get the legacy build-sibling fallback.
-pub fn set_work_root_override(path: PathBuf) -> Result<()> {
-    WORK_ROOT_OVERRIDE
-        .set(path)
-        .map_err(|_| anyhow::anyhow!("work root override is already installed"))
-}
-
-/// The local per-VM work root: explicit policy override when installed, else
-/// the legacy build sibling for library/test callers.
-pub fn work_root(build_root: &Path) -> PathBuf {
-    WORK_ROOT_OVERRIDE
-        .get()
-        .cloned()
-        .unwrap_or_else(|| build_root.parent().unwrap_or(build_root).join("work"))
-}
+pub use crate::job::{set_work_root_override, work_root};
 
 #[cfg(test)]
 fn has_job_marker(work_dir: &Path) -> Result<bool> {

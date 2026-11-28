@@ -1031,7 +1031,7 @@ fn is_volatile(name: &str) -> bool {
 /// dir or a shared build dir can still be written by another process between
 /// the check and the copy. The job marker decides which proof applies.
 fn authorize_harvest(build_root: &Path, trust: HarvestTrust<'_>) -> Result<()> {
-    let work_root = crate::exec::work_root(build_root);
+    let work_root = crate::job::work_root(build_root);
     authorize_harvest_at(build_root, trust, &work_root)
 }
 

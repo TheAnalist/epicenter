@@ -12,7 +12,7 @@ mod tests;
 use anyhow::Result;
 use clap::Parser;
 
-use epicenter_cli::{config, exec, paths, settings, util, vault};
+use epicenter_cli::{config, job, paths, settings, util, vault};
 
 use args::{Cli, Command, StoreCommand};
 use build::{cmd_compact, cmd_doctor, cmd_exec, cmd_overlap, cmd_prune, cmd_status};
@@ -47,7 +47,7 @@ pub(super) fn run() -> Result<()> {
         vault::set_store_override(store)?;
     }
     let (work_root, _) = settings.work_root_or_default()?;
-    exec::set_work_root_override(work_root)?;
+    job::set_work_root_override(work_root)?;
     let link = settings.link()?.0;
     match cli.command {
         Command::Setup(args) => cmd_setup(&args, &settings),
