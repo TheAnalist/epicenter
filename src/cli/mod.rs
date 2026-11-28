@@ -167,7 +167,7 @@ pub(super) fn configured_remote(
                     util::warn(util::GLYPH_WARN)
                 ),
             }
-            Ok(pin.map(settings::RemotePolicy::pin_only).transpose()?)
+            Ok(pin.map(settings::RemotePolicy::pin_only))
         }
     }
 }

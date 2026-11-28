@@ -5,9 +5,9 @@ use std::path::{Path, PathBuf};
 use toml_edit::{DocumentMut, Item, Table, value};
 
 use super::cargo::{
-    CargoEdit, cargo_build_dir_in, cargo_config_path_in, header_flags, key_matches,
-    managed_targets, read_build_key, remove_build_key, remove_target_rustflags, set_build_key,
-    set_incremental, set_target_rustflags, validate_config_value,
+    CargoEdit, cargo_build_dir_in, cargo_config_path_in, code_lines, key_matches, managed_targets,
+    read_build_key, remove_build_key, remove_target_rustflags, set_build_key, set_incremental,
+    set_target_rustflags, table_header, validate_config_value,
 };
 use super::revert::backup_file;
 use crate::paths::{self, DEFAULT_BUILD_DIR};
@@ -534,14 +534,15 @@ fn set_top_key(text: &mut String, key: &str, wanted: &str) -> bool {
     let mut lines: Vec<String> = text.lines().map(str::to_string).collect();
     let mut first_table = lines.len();
     let mut found = None;
-    let flags = header_flags(text);
+    let flags = code_lines(text);
     for (index, line) in lines.iter().enumerate() {
         let trimmed = line.trim();
-        if flags.get(index).copied().unwrap_or(false) {
+        let code = flags.get(index).copied().unwrap_or(false);
+        if code && table_header(trimmed).is_some() {
             first_table = index;
             break;
         }
-        if let Some((candidate, _)) = trimmed.split_once('=') {
+        if code && let Some((candidate, _)) = trimmed.split_once('=') {
             if key_matches(candidate, key) {
                 found = Some(index);
                 break;
@@ -568,13 +569,14 @@ fn set_top_key(text: &mut String, key: &str, wanted: &str) -> bool {
 fn remove_top_key(text: &mut String, key: &str) -> bool {
     let mut lines: Vec<String> = text.lines().map(str::to_string).collect();
     let mut found = None;
-    let flags = header_flags(text);
+    let flags = code_lines(text);
     for (index, line) in lines.iter().enumerate() {
         let trimmed = line.trim();
-        if flags.get(index).copied().unwrap_or(false) {
+        let code = flags.get(index).copied().unwrap_or(false);
+        if code && table_header(trimmed).is_some() {
             break;
         }
-        if let Some((candidate, _)) = trimmed.split_once('=') {
+        if code && let Some((candidate, _)) = trimmed.split_once('=') {
             if key_matches(candidate, key) {
                 found = Some(index);
                 break;

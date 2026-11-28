@@ -405,8 +405,10 @@ pub fn harvest_with_trust(
                     // view drops the remote bytes instead of treating them as
                     // the fresh build.
                     let existing = &manifest.units[slot];
-                    if existing.origin.is_some() && existing.hash != entry.hash {
-                        entry.superseded = existing.superseded.clone();
+                    // History outlives the entry that recorded it: a later
+                    // local refresh must still be able to clean a reused view.
+                    entry.superseded = existing.superseded.clone();
+                    if existing.origin.is_some() {
                         entry.superseded.extend(
                             existing
                                 .files
@@ -418,6 +420,8 @@ pub fn harvest_with_trust(
                                     sha256: file.sha256.clone(),
                                 }),
                         );
+                    }
+                    if !entry.superseded.is_empty() {
                         entry
                             .superseded
                             .sort_by(|a, b| a.dest.cmp(&b.dest).then(a.sha256.cmp(&b.sha256)));

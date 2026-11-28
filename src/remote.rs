@@ -52,6 +52,7 @@ pub use index::{
 };
 pub use publish::{
     PublishOutcome, PublishRequest, publish, publisher_public_key, record_publish_state,
+    staged_rotation_public_key,
 };
 pub use reader::{FetchReport, FetchRequest, fetch_and_import, preview};
 pub use schema::{

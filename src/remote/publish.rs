@@ -401,6 +401,38 @@ pub fn publisher_public_key(
     Ok(None)
 }
 
+/// Public key for a staged rotation candidate that signed a committed
+/// pointer. Unlike [`publisher_public_key`], this never returns the active
+/// identity: an ordinary publish may only recover a rotation from a candidate,
+/// not silently switch to a different active key.
+pub fn staged_rotation_public_key(
+    url: &str,
+    explicit_state: Option<&Path>,
+    key_id: &str,
+) -> Result<Option<String>> {
+    let url = settings::normalize_remote_url(url)?;
+    let state_dir = publisher_state_dir(explicit_state)?;
+    let active = key_path(&state_dir, &url);
+    let mut candidates = vec![rotation_path(&active, key_id)];
+    if let Ok(legacy) = legacy_key_path(&state_dir, &url) {
+        candidates.push(rotation_path(&legacy, key_id));
+    }
+    for path in candidates {
+        match read_key(&path) {
+            Ok(key) => {
+                let identity = identity_from_key(key, false);
+                if identity.key_id == key_id {
+                    return Ok(Some(identity.public_key));
+                }
+            }
+            Err(err) if crate::util::is_not_found(&err) => {}
+            // A damaged candidate is inert; another candidate may still match.
+            Err(_) => {}
+        }
+    }
+    Ok(None)
+}
+
 /// Staged candidate file for one rotation. The key ID is part of the name, so
 /// a concurrent rotation writes its own candidate instead of overwriting this
 /// one; `ed25519:<hex>` folds to a portable file-name suffix. A candidate left
@@ -455,6 +487,15 @@ fn resolve_identity_confirmed(
         && let Ok(key) = read_key(&legacy)
     {
         write_key(&path, &key, false)?;
+    }
+    // A committed pointer may name a candidate staged under the legacy bucket
+    // name. Copy that candidate into endpoint scope without promoting it, and
+    // leave the legacy source for other prefixes.
+    if let Some(current) = current_key_id
+        && let Ok(legacy) = legacy_key_path(state_dir, url)
+        && let Ok(key) = read_key(&rotation_path(&legacy, current))
+    {
+        write_key(&rotation_path(&path, current), &key, false)?;
     }
 
     if rotate {

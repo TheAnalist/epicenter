@@ -15,7 +15,7 @@ pub(super) fn cmd_publish(args: &PublishArgs, settings: &settings::Settings) -> 
             .clone()
             .context("no `[remote] url`; pass `--url s3://bucket/prefix`")?,
     };
-    let expected_key_id = match args.expect_key_id.as_deref() {
+    let mut expected_key_id = match args.expect_key_id.as_deref() {
         // A full public key (with or without the `ed25519:` prefix) is
         // normalized to the short id that signs the index.
         Some(raw) if settings::is_publisher_key_hex(raw) => {
@@ -64,6 +64,23 @@ pub(super) fn cmd_publish(args: &PublishArgs, settings: &settings::Settings) -> 
         &url,
         args.publisher_state.as_deref(),
     )?;
+    // The global pin is the default expectation, but an interrupted rotation
+    // commits a pointer signed by a staged candidate. That candidate is
+    // trusted local state, so do not turn the old pin into an explicit
+    // expectation that blocks the recovery. `--expect-key-id` stays strict.
+    if args.expect_key_id.is_none()
+        && !args.rotate_key
+        && let Some(current) = &current
+        && expected_key_id.as_deref() != Some(current.pointer.key_id.as_str())
+        && remote::staged_rotation_public_key(
+            &url,
+            args.publisher_state.as_deref(),
+            &current.pointer.key_id,
+        )?
+        .is_some()
+    {
+        expected_key_id = None;
+    }
 
     let outcome = remote::publish(&remote::PublishRequest {
         store_root: &store_root,
@@ -233,7 +250,7 @@ fn fetch_remote_pointer(
             // for this verification and let `remote::publish` heal the split.
             // An explicit `--expect-key-id` stays strict.
             Err(err) if expected_public_key.is_none() => {
-                match remote::publisher_public_key(url, publisher_state, &pointer.key_id)? {
+                match remote::staged_rotation_public_key(url, publisher_state, &pointer.key_id)? {
                     Some(local) => local,
                     None => {
                         return Err(err).with_context(|| {

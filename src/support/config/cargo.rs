@@ -51,10 +51,10 @@ pub(super) fn table_header(line: &str) -> Option<String> {
     (header.starts_with('[') && header.ends_with(']')).then(|| header.replace([' ', '\t'], ""))
 }
 
-/// Which lines begin a real table header, ignoring lines that only look like
-/// one inside a multi-line string. Doc examples in `[env]` routinely contain
-/// `[build]` and a decoy key; treating those as structure edits the decoy.
-pub(super) fn header_flags(text: &str) -> Vec<bool> {
+/// Which lines start outside a multi-line string. Doc examples in `[env]`
+/// routinely contain `[build]` and a decoy key; neither is structure. A `true`
+/// entry still needs [`table_header`] to tell a header from an assignment.
+pub(super) fn code_lines(text: &str) -> Vec<bool> {
     #[derive(Clone, Copy, PartialEq)]
     enum State {
         Normal,
@@ -69,7 +69,7 @@ pub(super) fn header_flags(text: &str) -> Vec<bool> {
         let starts_normal = state == State::Normal;
         let trimmed = line.trim_start();
         let is_header = starts_normal && trimmed.starts_with('[') && table_header(line).is_some();
-        flags.push(is_header);
+        flags.push(starts_normal);
         if is_header {
             // A header can contain a quoted key, but never a multi-line string.
             continue;
@@ -80,11 +80,11 @@ pub(super) fn header_flags(text: &str) -> Vec<bool> {
             match state {
                 State::Normal => match bytes[i] {
                     b'#' => break,
-                    b'"' if line[i..].starts_with("\"\"\"") => {
+                    b'"' if bytes[i..].starts_with(b"\"\"\"") => {
                         state = State::MultiBasic;
                         i += 3;
                     }
-                    b'\'' if line[i..].starts_with("'''") => {
+                    b'\'' if bytes[i..].starts_with(b"'''") => {
                         state = State::MultiLiteral;
                         i += 3;
                     }
@@ -117,7 +117,7 @@ pub(super) fn header_flags(text: &str) -> Vec<bool> {
                 State::MultiBasic => {
                     if bytes[i] == b'\\' {
                         i += 2;
-                    } else if line[i..].starts_with("\"\"\"") {
+                    } else if bytes[i..].starts_with(b"\"\"\"") {
                         state = State::Normal;
                         i += 3;
                     } else {
@@ -125,7 +125,7 @@ pub(super) fn header_flags(text: &str) -> Vec<bool> {
                     }
                 }
                 State::MultiLiteral => {
-                    if line[i..].starts_with("'''") {
+                    if bytes[i..].starts_with(b"'''") {
                         state = State::Normal;
                         i += 3;
                     } else {
@@ -233,15 +233,16 @@ impl CargoEdit {
 /// header), which is exactly where `read_table_key` accepts them.
 fn dotted_build_line(lines: &[String], key: &str) -> Option<usize> {
     let dotted = format!("build.{key}");
-    let flags = header_flags(&lines.join("\n"));
+    let flags = code_lines(&lines.join("\n"));
     for (index, line) in lines.iter().enumerate() {
         let trimmed = line.trim();
-        if flags.get(index).copied().unwrap_or(false) {
+        if flags.get(index).copied().unwrap_or(false) && table_header(trimmed).is_some() {
             return None;
         }
-        if trimmed
-            .split_once('=')
-            .is_some_and(|(candidate, _)| bare_key(candidate) == dotted)
+        if flags.get(index).copied().unwrap_or(false)
+            && trimmed
+                .split_once('=')
+                .is_some_and(|(candidate, _)| bare_key(candidate) == dotted)
         {
             return Some(index);
         }
@@ -252,7 +253,7 @@ fn dotted_build_line(lines: &[String], key: &str) -> Option<usize> {
 /// Drop every `key = ...` line inside the `[build]` table. Returns whether one
 /// was found.
 fn drop_build_key_lines(lines: &mut Vec<String>, key: &str) -> bool {
-    let flags = header_flags(&lines.join("\n"));
+    let flags = code_lines(&lines.join("\n"));
     let mut in_build = false;
     let mut removed = false;
     let mut at = 0;
@@ -260,13 +261,13 @@ fn drop_build_key_lines(lines: &mut Vec<String>, key: &str) -> bool {
         let index = at;
         at += 1;
         let trimmed = line.trim();
-        if flags.get(index).copied().unwrap_or(false) {
-            if let Some(header) = table_header(trimmed) {
-                in_build = header == "[build]";
-            }
+        let code = flags.get(index).copied().unwrap_or(false);
+        if code && let Some(header) = table_header(trimmed) {
+            in_build = header == "[build]";
             return true;
         }
-        let doomed = in_build
+        let doomed = code
+            && in_build
             && trimmed
                 .split_once('=')
                 .is_some_and(|(candidate, _)| key_matches(candidate, key));
@@ -285,14 +286,15 @@ fn set_build_table_key(
     wanted: &str,
 ) -> CargoEdit {
     // Scan to the next table header: that is the whole [build] table.
-    let flags = header_flags(&lines.join("\n"));
+    let flags = code_lines(&lines.join("\n"));
     let mut j = header + 1;
     while j < lines.len() {
         let t = lines[j].trim();
-        if flags.get(j).copied().unwrap_or(false) {
+        let code = flags.get(j).copied().unwrap_or(false);
+        if code && table_header(t).is_some() {
             break;
         }
-        if t.split_once('=').is_some_and(|(k, _)| key_matches(k, key)) {
+        if code && t.split_once('=').is_some_and(|(k, _)| key_matches(k, key)) {
             if t == wanted {
                 return CargoEdit::AlreadySet;
             }
@@ -326,7 +328,7 @@ pub(super) fn set_build_key(text: &mut String, key: &str, value: &str, is_bool: 
 
     // Exact header match (whitespace-insensitive) — `.contains("[build]")`
     // would also match comments, sub-table names, or doc strings.
-    let flags = header_flags(&lines.join("\n"));
+    let flags = code_lines(&lines.join("\n"));
     let header = (0..lines.len()).find(|&index| {
         flags.get(index).copied().unwrap_or(false)
             && table_header(lines[index].trim()).as_deref() == Some("[build]")
@@ -530,17 +532,18 @@ pub(super) fn set_target_rustflags(
     stale: &[String],
 ) -> (CargoEdit, bool) {
     let mut lines: Vec<String> = text.lines().map(str::to_string).collect();
-    let flags = header_flags(&lines.join("\n"));
+    let flags = code_lines(&lines.join("\n"));
     if let Some(header) = (0..lines.len()).find(|&index| {
         flags.get(index).copied().unwrap_or(false) && is_target_header(&lines[index], target)
     }) {
         let mut end = header + 1;
         while end < lines.len() {
             let trimmed = lines[end].trim();
-            if flags.get(end).copied().unwrap_or(false) {
+            let code = flags.get(end).copied().unwrap_or(false);
+            if code && table_header(trimmed).is_some() {
                 break;
             }
-            if let Some((key, value)) = trimmed.split_once('=') {
+            if code && let Some((key, value)) = trimmed.split_once('=') {
                 if key_matches(key, "rustflags") {
                     let value = clean_toml_value(value);
                     if value == literal {
@@ -586,15 +589,16 @@ pub(super) fn remove_target_rustflags(
     let mut in_table = false;
     let mut removed = false;
     let mut conflict = false;
-    let flags = header_flags(text);
+    let flags = code_lines(text);
     for (index, line) in text.lines().enumerate() {
         let trimmed = line.trim();
-        if flags.get(index).copied().unwrap_or(false) {
+        let code = flags.get(index).copied().unwrap_or(false);
+        if code && table_header(trimmed).is_some() {
             in_table = is_target_header(line, target);
             out.push(line.to_string());
             continue;
         }
-        if in_table {
+        if code && in_table {
             if let Some((key, value)) = trimmed.split_once('=') {
                 if key_matches(key, "rustflags") {
                     let value = clean_toml_value(value);
@@ -627,17 +631,19 @@ pub(super) fn remove_target_rustflags(
 pub(super) fn managed_targets(text: &str) -> Vec<String> {
     let mut targets = std::collections::BTreeSet::new();
     let mut current = None;
-    let flags = header_flags(text);
+    let flags = code_lines(text);
     for (index, line) in text.lines().enumerate() {
         let trimmed = line.trim();
-        if flags.get(index).copied().unwrap_or(false) {
+        let code = flags.get(index).copied().unwrap_or(false);
+        if code && table_header(trimmed).is_some() {
             current = target_table_name(trimmed);
             continue;
         }
         let Some(target) = current.as_ref() else {
             continue;
         };
-        if let Some((key, value)) = trimmed.split_once('=')
+        if code
+            && let Some((key, value)) = trimmed.split_once('=')
             && key_matches(key, "rustflags")
             && is_managed_linker_flags(&clean_toml_value(value))
         {
@@ -698,7 +704,7 @@ pub fn read_table_key(text: &str, table: &str, key: &str) -> Option<String> {
     let dotted = format!("{table}.{key}");
     let mut in_table = false;
     let mut at_root = true;
-    let flags = header_flags(text);
+    let flags = code_lines(text);
     for (index, line) in text.lines().enumerate() {
         let trimmed = line.trim();
         if flags.get(index).copied().unwrap_or(false)
@@ -708,15 +714,17 @@ pub fn read_table_key(text: &str, table: &str, key: &str) -> Option<String> {
             in_table = name == header;
             continue;
         }
+        let code = flags.get(index).copied().unwrap_or(false);
         let candidate = trimmed.split_once('=').map(|(k, _)| k.trim());
         // TOML allows `build.build-dir = ...` at the document root.
-        if at_root
+        if code
+            && at_root
             && candidate.is_some_and(|candidate| bare_key(candidate) == dotted)
             && let Some((_, value)) = trimmed.split_once('=')
         {
             return Some(clean_toml_value(value));
         }
-        if !in_table {
+        if !code || !in_table {
             continue;
         }
         if let Some((candidate, value)) = trimmed.split_once('=') {
@@ -1123,6 +1131,29 @@ mod tests {
         assert!(!src.contains("rustc-wrapper"));
         assert!(src.contains("build.build-dir = '/c'"), "got:\n{src}");
         assert_eq!(read_build_key(&src, "rustc-wrapper"), None);
+    }
+
+    #[test]
+    fn assignments_inside_multiline_strings_are_not_read_or_edited() {
+        let mut src =
+            "DOC = \"\"\"\n[build]\nbuild-dir = '/decoy'\n\"\"\"\n\n[build]\nbuild-dir = '/real'\n"
+                .to_string();
+        assert_eq!(read_build_key(&src, "build-dir").as_deref(), Some("/real"));
+        assert_eq!(
+            set_build_key(&mut src, "build-dir", "/new", false),
+            CargoEdit::Replaced
+        );
+        assert!(src.contains("build-dir = '/decoy'"), "got:\n{src}");
+        assert!(src.contains("build-dir = '/new'"), "got:\n{src}");
+        assert!(!src.contains("build-dir = '/real'"), "got:\n{src}");
+    }
+
+    #[test]
+    fn multiline_scanner_handles_multibyte_text() {
+        let src = "DOC = \"\"\"café\"\"\"\n[build]\nbuild-dir = '/real'\n";
+        assert_eq!(read_build_key(src, "build-dir").as_deref(), Some("/real"));
+        let src = "DOC = '''naïve'''\n[build]\nbuild-dir = '/real'\n";
+        assert_eq!(read_build_key(src, "build-dir").as_deref(), Some("/real"));
     }
 
     #[test]

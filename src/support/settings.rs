@@ -199,18 +199,20 @@ impl RemotePolicy {
     /// A policy that only carries the publisher pin. Used when the merged
     /// policy is invalid: fetching stays off, but the revocation filter keeps
     /// the trusted key.
-    pub fn pin_only(key_id: String) -> Result<Self> {
-        Ok(Self {
+    pub fn pin_only(key_id: String) -> Self {
+        Self {
             tier: RemoteTier::Libraries,
             tier_source: Source::Auto,
             enabled: false,
             url: None,
             publisher_key: None,
             key_id: Some(key_id),
-            cache: crate::paths::default_remote_cache()?,
+            // Fetching is disabled, so no cache location is resolved: a local
+            // restore must not fail because the remote cache is unavailable.
+            cache: std::path::PathBuf::new(),
             transport: RemoteTransport::AnonymousHttps,
             region: None,
-        })
+        }
     }
 
     /// Endpoint suitable for logs: no query string, fragment or credentials.

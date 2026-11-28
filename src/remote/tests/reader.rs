@@ -323,10 +323,12 @@ fn restore_skips_units_imported_under_a_revoked_key() -> Result<()> {
     assert_eq!(first.units_revoked, 0);
     let manifest = crate::vault::load_manifest(store.path(), &generation)?.expect("manifest");
     let unit = manifest.units.first().expect("imported unit");
-    let artifact = view
-        .path()
-        .join(&unit.profile)
-        .join(&unit.files.first().expect("artifact").dest);
+    let file = unit
+        .files
+        .iter()
+        .find(|file| file.role == "artifact")
+        .expect("artifact file");
+    let artifact = view.path().join(&unit.profile).join(&file.dest);
     assert!(artifact.is_file(), "the first restore seeds the artifact");
 
     let second = crate::vault::restore_with(
