@@ -1,6 +1,10 @@
+use super::checks::*;
 use super::*;
+use crate::fingerprint::{ArtifactInfo, Unit};
+use crate::who;
 use std::fs;
-use std::time::Duration;
+use std::path::Path;
+use std::time::{Duration, SystemTime};
 
 #[test]
 fn truthiness_parsing() {
