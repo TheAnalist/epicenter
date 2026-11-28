@@ -494,18 +494,18 @@ pub(super) fn cmd_exec(
     rm: bool,
     command: &[String],
 ) -> Result<()> {
-    let remote = if no_remote {
-        None
-    } else {
-        match settings.remote() {
-            Ok(policy) => Some(policy),
-            Err(err) => {
+    // `--no-remote` skips the fetch, not the publisher pin: restore still has
+    // to reject units imported under a key the configuration no longer trusts.
+    let remote = match settings.remote() {
+        Ok(policy) => Some(policy),
+        Err(err) => {
+            if !no_remote {
                 eprintln!(
                     "  {} remote policy ignored: {err:#}",
                     util::warn(util::GLYPH_WARN)
                 );
-                None
             }
+            None
         }
     };
     let root = config::cache_root()?;
