@@ -700,6 +700,7 @@ pub fn restore_with(
         std::collections::HashMap::new()
     };
 
+    let mut installed = std::collections::HashSet::new();
     let outcomes: Vec<RestoreUnitResult> = if !parallel {
         jobs.iter()
             .map(|(at, entry)| {
@@ -711,6 +712,7 @@ pub fn restore_with(
                     entry,
                     None,
                     &removed,
+                    &mut installed,
                     dry_run,
                     link_plan,
                 )
@@ -728,6 +730,7 @@ pub fn restore_with(
                         entry,
                         Some(&owners),
                         &removed,
+                        &mut std::collections::HashSet::new(),
                         false,
                         link_plan,
                     )
@@ -1032,6 +1035,7 @@ fn restore_unit(
     entry: &UnitEntry,
     owners: Option<&std::collections::HashMap<String, usize>>,
     removed: &std::collections::HashSet<String>,
+    installed: &mut std::collections::HashSet<String>,
     dry_run: bool,
     link: LinkPlan,
 ) -> RestoreUnitResult {
@@ -1069,7 +1073,10 @@ fn restore_unit(
         let dst = view_root.join(&dest_rel);
         // A dry run simulates the cleanup that a real run performs first, so a
         // destination it would remove must be planned as a copy, not existing.
-        let simulated_missing = dry_run && removed.contains(&dest_key(entry, file));
+        // Once one provider plans that copy, later providers seen it as
+        // existing, matching the serial real run.
+        let key = dest_key(entry, file);
+        let simulated_missing = dry_run && removed.contains(&key) && !installed.contains(&key);
         match inspect_destination(&dst) {
             _ if simulated_missing => {}
             DestinationState::Artifact => {
@@ -1108,6 +1115,7 @@ fn restore_unit(
         let linkable = is_linkable_artifact(&file.path, link.policy);
         let shared = linkable;
         if dry_run {
+            installed.insert(key);
             out.touched = true;
             if shared && link.predicts_link() && file.object.is_none() {
                 out.files_linked += 1;
@@ -1544,6 +1552,7 @@ mod tests {
 
         let mut removed = std::collections::HashSet::new();
         removed.insert(dest_key(&entry, &entry.files[0]));
+        let mut installed = std::collections::HashSet::new();
         let out = restore_unit(
             view.path(),
             units.path(),
@@ -1552,12 +1561,30 @@ mod tests {
             &entry,
             None,
             &removed,
+            &mut installed,
             true,
             copy_plan(),
         );
         assert_eq!(out.files_existing, 0);
         assert_eq!(out.files_copied + out.files_linked, 1);
         assert_eq!(out.fatal_errors, 0);
+
+        // A second provider sharing the destination sees the first planned
+        // installation, matching the serial real run.
+        let second = restore_unit(
+            view.path(),
+            units.path(),
+            generation.path(),
+            0,
+            &entry,
+            None,
+            &removed,
+            &mut installed,
+            true,
+            copy_plan(),
+        );
+        assert_eq!(second.files_existing, 1);
+        assert_eq!(second.files_copied + second.files_linked, 0);
         Ok(())
     }
 
@@ -1719,6 +1746,7 @@ mod tests {
             &entry,
             None,
             &std::collections::HashSet::new(),
+            &mut std::collections::HashSet::new(),
             false,
             copy_plan(),
         );
@@ -1746,6 +1774,7 @@ mod tests {
             &entry,
             None,
             &std::collections::HashSet::new(),
+            &mut std::collections::HashSet::new(),
             false,
             copy_plan(),
         );
@@ -1774,6 +1803,7 @@ mod tests {
             &entry,
             None,
             &std::collections::HashSet::new(),
+            &mut std::collections::HashSet::new(),
             false,
             copy_plan(),
         );
