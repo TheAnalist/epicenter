@@ -51,6 +51,97 @@ pub(super) fn table_header(line: &str) -> Option<String> {
     (header.starts_with('[') && header.ends_with(']')).then(|| header.replace([' ', '\t'], ""))
 }
 
+/// Which lines begin a real table header, ignoring lines that only look like
+/// one inside a multi-line string. Doc examples in `[env]` routinely contain
+/// `[build]` and a decoy key; treating those as structure edits the decoy.
+pub(super) fn header_flags(text: &str) -> Vec<bool> {
+    #[derive(Clone, Copy, PartialEq)]
+    enum State {
+        Normal,
+        Basic,
+        Literal,
+        MultiBasic,
+        MultiLiteral,
+    }
+    let mut state = State::Normal;
+    let mut flags = Vec::new();
+    for line in text.lines() {
+        let starts_normal = state == State::Normal;
+        let trimmed = line.trim_start();
+        let is_header = starts_normal && trimmed.starts_with('[') && table_header(line).is_some();
+        flags.push(is_header);
+        if is_header {
+            // A header can contain a quoted key, but never a multi-line string.
+            continue;
+        }
+        let bytes = line.as_bytes();
+        let mut i = 0;
+        while i < bytes.len() {
+            match state {
+                State::Normal => match bytes[i] {
+                    b'#' => break,
+                    b'"' if line[i..].starts_with("\"\"\"") => {
+                        state = State::MultiBasic;
+                        i += 3;
+                    }
+                    b'\'' if line[i..].starts_with("'''") => {
+                        state = State::MultiLiteral;
+                        i += 3;
+                    }
+                    b'"' => {
+                        state = State::Basic;
+                        i += 1;
+                    }
+                    b'\'' => {
+                        state = State::Literal;
+                        i += 1;
+                    }
+                    _ => i += 1,
+                },
+                State::Basic => {
+                    if bytes[i] == b'\\' {
+                        i += 2;
+                    } else if bytes[i] == b'"' {
+                        state = State::Normal;
+                        i += 1;
+                    } else {
+                        i += 1;
+                    }
+                }
+                State::Literal => {
+                    if bytes[i] == b'\'' {
+                        state = State::Normal;
+                    }
+                    i += 1;
+                }
+                State::MultiBasic => {
+                    if bytes[i] == b'\\' {
+                        i += 2;
+                    } else if line[i..].starts_with("\"\"\"") {
+                        state = State::Normal;
+                        i += 3;
+                    } else {
+                        i += 1;
+                    }
+                }
+                State::MultiLiteral => {
+                    if line[i..].starts_with("'''") {
+                        state = State::Normal;
+                        i += 3;
+                    } else {
+                        i += 1;
+                    }
+                }
+            }
+        }
+        // A single-line string cannot continue past its line.
+        if matches!(state, State::Basic | State::Literal) {
+            state = State::Normal;
+        }
+    }
+    flags
+}
+
 /// Cargo's *global* config file: `$CARGO_HOME/config.toml`.
 /// Settings there apply to every project on the machine.
 pub fn cargo_config_path() -> Result<PathBuf> {
@@ -77,12 +168,16 @@ pub(super) fn cargo_config_path_in(cargo_home: &Path) -> Result<PathBuf> {
         "CARGO_HOME",
     )?;
     // Cargo reads `config` before `config.toml` when both exist; target the
-    // file Cargo actually uses so setup and revert agree with it.
+    // file Cargo actually uses so setup and revert agree with it. Only a
+    // genuine absence falls back: a symlink/reparse point must be surfaced,
+    // not silently skipped, or setup would edit a file Cargo ignores.
     let legacy = cargo_home.join("config");
-    let path = if crate::util::metadata_nofollow(&legacy).is_ok() {
-        legacy
-    } else {
-        cargo_home.join("config.toml")
+    let path = match crate::util::metadata_nofollow(&legacy) {
+        Ok(_) => legacy,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => cargo_home.join("config.toml"),
+        Err(err) => {
+            return Err(err).with_context(|| format!("inspecting {}", legacy.display()));
+        }
     };
     if path.is_relative() {
         anyhow::bail!(
@@ -138,9 +233,10 @@ impl CargoEdit {
 /// header), which is exactly where `read_table_key` accepts them.
 fn dotted_build_line(lines: &[String], key: &str) -> Option<usize> {
     let dotted = format!("build.{key}");
+    let flags = header_flags(&lines.join("\n"));
     for (index, line) in lines.iter().enumerate() {
         let trimmed = line.trim();
-        if table_header(trimmed).is_some() {
+        if flags.get(index).copied().unwrap_or(false) {
             return None;
         }
         if trimmed
@@ -156,12 +252,18 @@ fn dotted_build_line(lines: &[String], key: &str) -> Option<usize> {
 /// Drop every `key = ...` line inside the `[build]` table. Returns whether one
 /// was found.
 fn drop_build_key_lines(lines: &mut Vec<String>, key: &str) -> bool {
+    let flags = header_flags(&lines.join("\n"));
     let mut in_build = false;
     let mut removed = false;
+    let mut at = 0;
     lines.retain(|line| {
+        let index = at;
+        at += 1;
         let trimmed = line.trim();
-        if let Some(header) = table_header(trimmed) {
-            in_build = header == "[build]";
+        if flags.get(index).copied().unwrap_or(false) {
+            if let Some(header) = table_header(trimmed) {
+                in_build = header == "[build]";
+            }
             return true;
         }
         let doomed = in_build
@@ -183,10 +285,11 @@ fn set_build_table_key(
     wanted: &str,
 ) -> CargoEdit {
     // Scan to the next table header: that is the whole [build] table.
+    let flags = header_flags(&lines.join("\n"));
     let mut j = header + 1;
     while j < lines.len() {
         let t = lines[j].trim();
-        if table_header(t).is_some() {
+        if flags.get(j).copied().unwrap_or(false) {
             break;
         }
         if t.split_once('=').is_some_and(|(k, _)| key_matches(k, key)) {
@@ -222,10 +325,12 @@ pub(super) fn set_build_key(text: &mut String, key: &str, value: &str, is_bool: 
     let mut lines: Vec<String> = text.lines().map(str::to_string).collect();
 
     // Exact header match (whitespace-insensitive) — `.contains("[build]")`
-    // would also match comments or sub-table names.
-    let header = lines
-        .iter()
-        .position(|l| table_header(l.trim()).as_deref() == Some("[build]"));
+    // would also match comments, sub-table names, or doc strings.
+    let flags = header_flags(&lines.join("\n"));
+    let header = (0..lines.len()).find(|&index| {
+        flags.get(index).copied().unwrap_or(false)
+            && table_header(lines[index].trim()).as_deref() == Some("[build]")
+    });
 
     let mut repaired = false;
     let edit = if let Some(index) = dotted_build_line(&lines, key) {
@@ -425,11 +530,14 @@ pub(super) fn set_target_rustflags(
     stale: &[String],
 ) -> (CargoEdit, bool) {
     let mut lines: Vec<String> = text.lines().map(str::to_string).collect();
-    if let Some(header) = lines.iter().position(|line| is_target_header(line, target)) {
+    let flags = header_flags(&lines.join("\n"));
+    if let Some(header) = (0..lines.len()).find(|&index| {
+        flags.get(index).copied().unwrap_or(false) && is_target_header(&lines[index], target)
+    }) {
         let mut end = header + 1;
         while end < lines.len() {
             let trimmed = lines[end].trim();
-            if table_header(trimmed).is_some() {
+            if flags.get(end).copied().unwrap_or(false) {
                 break;
             }
             if let Some((key, value)) = trimmed.split_once('=') {
@@ -478,9 +586,10 @@ pub(super) fn remove_target_rustflags(
     let mut in_table = false;
     let mut removed = false;
     let mut conflict = false;
-    for line in text.lines() {
+    let flags = header_flags(text);
+    for (index, line) in text.lines().enumerate() {
         let trimmed = line.trim();
-        if table_header(trimmed).is_some() {
+        if flags.get(index).copied().unwrap_or(false) {
             in_table = is_target_header(line, target);
             out.push(line.to_string());
             continue;
@@ -518,9 +627,10 @@ pub(super) fn remove_target_rustflags(
 pub(super) fn managed_targets(text: &str) -> Vec<String> {
     let mut targets = std::collections::BTreeSet::new();
     let mut current = None;
-    for line in text.lines() {
+    let flags = header_flags(text);
+    for (index, line) in text.lines().enumerate() {
         let trimmed = line.trim();
-        if table_header(trimmed).is_some() {
+        if flags.get(index).copied().unwrap_or(false) {
             current = target_table_name(trimmed);
             continue;
         }
@@ -588,9 +698,12 @@ pub fn read_table_key(text: &str, table: &str, key: &str) -> Option<String> {
     let dotted = format!("{table}.{key}");
     let mut in_table = false;
     let mut at_root = true;
-    for line in text.lines() {
+    let flags = header_flags(text);
+    for (index, line) in text.lines().enumerate() {
         let trimmed = line.trim();
-        if let Some(name) = table_header(trimmed) {
+        if flags.get(index).copied().unwrap_or(false)
+            && let Some(name) = table_header(trimmed)
+        {
             at_root = false;
             in_table = name == header;
             continue;
@@ -1010,6 +1123,19 @@ mod tests {
         assert!(!src.contains("rustc-wrapper"));
         assert!(src.contains("build.build-dir = '/c'"), "got:\n{src}");
         assert_eq!(read_build_key(&src, "rustc-wrapper"), None);
+    }
+
+    #[test]
+    fn headers_inside_multiline_strings_are_not_structure() {
+        let mut src = "[env]\nDOC = \"\"\"\n[build] # example\nbuild-dir = '/decoy'\n\"\"\"\n\n[build] # real\nbuild-dir = '/real'\n".to_string();
+        assert_eq!(read_build_key(&src, "build-dir").as_deref(), Some("/real"));
+        assert_eq!(
+            set_build_key(&mut src, "build-dir", "/new", false),
+            CargoEdit::Replaced
+        );
+        assert!(src.contains("build-dir = '/decoy'"), "got:\n{src}");
+        assert!(src.contains("build-dir = '/new'"), "got:\n{src}");
+        assert!(!src.contains("build-dir = '/real'"), "got:\n{src}");
     }
 
     #[test]

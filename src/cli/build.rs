@@ -496,18 +496,7 @@ pub(super) fn cmd_exec(
 ) -> Result<()> {
     // `--no-remote` skips the fetch, not the publisher pin: restore still has
     // to reject units imported under a key the configuration no longer trusts.
-    let remote = match settings.remote() {
-        Ok(policy) => Some(policy),
-        Err(err) => {
-            if !no_remote {
-                eprintln!(
-                    "  {} remote policy ignored: {err:#}",
-                    util::warn(util::GLYPH_WARN)
-                );
-            }
-            None
-        }
-    };
+    let remote = super::configured_remote(settings)?;
     let root = config::cache_root()?;
     let cargo_home = match settings.cargo_home()? {
         (path, settings::Source::Global) => Some(path),

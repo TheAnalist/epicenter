@@ -14,7 +14,8 @@ use super::layout::{
     GENERATION_MARKER, ensure_store_root, lock_generation, units_dir, write_marker,
 };
 use super::manifest::{
-    FileEntry, Manifest, UnitEntry, UnitOrigin, canonical_rel, load_manifest, save_manifest,
+    FileEntry, Manifest, SupersededFile, UnitEntry, UnitOrigin, canonical_rel, load_manifest,
+    save_manifest,
 };
 
 // ── remote import ───────────────────────────────────────────────────────────
@@ -121,7 +122,7 @@ pub fn import_units(
             entry.files.iter().map(move |file| {
                 (
                     import_dest_key(&entry.profile, &file.dest),
-                    entry.name.clone(),
+                    unit_identity(&entry.name),
                 )
             })
         })
@@ -133,7 +134,7 @@ pub fn import_units(
 
     let result = (|| -> Result<()> {
         for unit in units {
-            let entry = import_entry(unit, origin)?;
+            let mut entry = import_entry(unit, origin)?;
 
             let replace_slot = match index.get(&unit_identity(&unit.name)) {
                 Some(&slot) if same_import_unit(&manifest.units[slot], &entry) => {
@@ -158,6 +159,26 @@ pub fn import_units(
                         (Some(old), Some(new)) if old.key_id != new.key_id
                     ) =>
                 {
+                    // The old entry leaves the manifest, so restore would no
+                    // longer see its files as revoked. Carry the old file
+                    // fingerprints with the replacement so a reused view can
+                    // drop those bytes.
+                    let old = &manifest.units[slot];
+                    entry.superseded = old.superseded.clone();
+                    entry.superseded.extend(
+                        old.files
+                            .iter()
+                            .filter(|file| !file.sha256.is_empty())
+                            .map(|file| SupersededFile {
+                                dest: file.dest.clone(),
+                                size: file.size,
+                                sha256: file.sha256.clone(),
+                            }),
+                    );
+                    entry
+                        .superseded
+                        .sort_by(|a, b| a.dest.cmp(&b.dest).then(a.sha256.cmp(&b.sha256)));
+                    entry.superseded.dedup();
                     Some(slot)
                 }
                 Some(_) => {
@@ -173,7 +194,7 @@ pub fn import_units(
             if entry.files.iter().any(|file| {
                 owners
                     .get(&import_dest_key(&entry.profile, &file.dest))
-                    .is_some_and(|owner| owner != &entry.name)
+                    .is_some_and(|owner| owner != &unit_identity(&entry.name))
             }) {
                 eprintln!(
                     "import: skipping unit {} (destination already owned by another unit)",
@@ -267,11 +288,12 @@ pub fn import_units(
             }
             renamed.push(final_dir);
 
-            owners.retain(|_, owner| owner != &entry.name);
+            let identity = unit_identity(&entry.name);
+            owners.retain(|_, owner| owner != &identity);
             for file in &entry.files {
                 owners.insert(
                     import_dest_key(&entry.profile, &file.dest),
-                    entry.name.clone(),
+                    identity.clone(),
                 );
             }
             report.files += entry.files.len();
@@ -366,6 +388,7 @@ fn import_entry(unit: &ImportUnit, origin: Option<&UnitOrigin>) -> Result<UnitEn
         stamp: unit.stamp,
         layout: Some(unit.layout),
         origin: origin.cloned(),
+        superseded: Vec::new(),
         files: Vec::with_capacity(unit.files.len()),
     };
     for file in &unit.files {

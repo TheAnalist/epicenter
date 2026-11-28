@@ -95,6 +95,7 @@ pub(crate) fn overlap_unit(hash: &str, size: u64) -> UnitEntry {
         version: None,
         stamp: 1,
         layout: None,
+        superseded: Vec::new(),
         files: vec![FileEntry {
             path: "lib-demo".into(),
             dest: "deps/libdemo".into(),

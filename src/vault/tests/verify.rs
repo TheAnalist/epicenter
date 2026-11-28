@@ -57,6 +57,7 @@ fn a_shared_blob_is_checked_once_and_reported_per_reference() {
         version: None,
         stamp: 1,
         layout: Some(fingerprint::UnitLayout::Classic),
+        superseded: Vec::new(),
         files: vec![file(size)],
     };
     let manifest = Manifest {

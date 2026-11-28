@@ -82,6 +82,7 @@ fn manifest_validation_rejects_escapes() {
         version: None,
         stamp: 1,
         layout: None,
+        superseded: Vec::new(),
         files: vec![FileEntry {
             path: path.into(),
             dest: dest.into(),

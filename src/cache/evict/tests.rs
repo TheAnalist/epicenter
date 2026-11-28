@@ -867,6 +867,7 @@ fn stale_drops_non_active_generations_from_the_store() -> Result<()> {
             version: None,
             stamp: 1,
             layout: None,
+            superseded: Vec::new(),
             files: vec![crate::vault::FileEntry {
                 path: "lib-old".into(),
                 dest: ".fingerprint/oldpkg-0000111122223333/lib-old".into(),

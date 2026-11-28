@@ -196,6 +196,23 @@ pub struct RemotePolicy {
 }
 
 impl RemotePolicy {
+    /// A policy that only carries the publisher pin. Used when the merged
+    /// policy is invalid: fetching stays off, but the revocation filter keeps
+    /// the trusted key.
+    pub fn pin_only(key_id: String) -> Result<Self> {
+        Ok(Self {
+            tier: RemoteTier::Libraries,
+            tier_source: Source::Auto,
+            enabled: false,
+            url: None,
+            publisher_key: None,
+            key_id: Some(key_id),
+            cache: crate::paths::default_remote_cache()?,
+            transport: RemoteTransport::AnonymousHttps,
+            region: None,
+        })
+    }
+
     /// Endpoint suitable for logs: no query string, fragment or credentials.
     pub fn redacted_url(&self) -> Option<String> {
         let url = self.url.as_deref()?;
@@ -545,6 +562,21 @@ impl Settings {
             transport,
             region,
         })
+    }
+
+    /// The publisher key id from the global `[remote]` table, even when the
+    /// merged policy is rejected (for example a project set a forbidden
+    /// field). Restore still has to reject units imported under an untrusted
+    /// key, so losing the pin must not silently disable that filter.
+    pub fn global_remote_key_id(&self) -> Result<Option<String>> {
+        let Some(global) = self.global.as_ref().and_then(|file| file.remote.as_ref()) else {
+            return Ok(None);
+        };
+        let Some(raw) = global.publisher_key.as_deref() else {
+            return Ok(None);
+        };
+        let key = normalize_remote_publisher_key(raw)?;
+        Ok(Some(remote_key_id(&key)?))
     }
 
     /// Global-only local work root. A project file cannot redirect job dirs:

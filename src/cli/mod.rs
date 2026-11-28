@@ -64,7 +64,7 @@ pub(super) fn run() -> Result<()> {
             args.trusted,
         ),
         Command::Restore(args) => {
-            let remote = configured_remote(&settings);
+            let remote = configured_remote(&settings)?;
             cmd_restore(
                 link,
                 args.into.as_deref(),
@@ -118,7 +118,7 @@ fn cmd_store(command: StoreCommand, settings: &settings::Settings) -> Result<()>
             args.trusted,
         ),
         StoreCommand::Restore(args) => {
-            let remote = configured_remote(settings);
+            let remote = configured_remote(settings)?;
             cmd_restore(
                 link,
                 args.into.as_deref(),
@@ -148,15 +148,26 @@ pub(super) fn label(text: &str) -> String {
 
 /// The configured remote policy. `--no-remote` only disables fetching; the
 /// pinned publisher key still governs which vault units may be seeded.
-pub(super) fn configured_remote(settings: &settings::Settings) -> Option<settings::RemotePolicy> {
+pub(super) fn configured_remote(
+    settings: &settings::Settings,
+) -> Result<Option<settings::RemotePolicy>> {
     match settings.remote() {
-        Ok(policy) => Some(policy),
+        Ok(policy) => Ok(Some(policy)),
         Err(err) => {
-            eprintln!(
-                "  {} remote policy ignored: {err:#}",
-                util::warn(util::GLYPH_WARN)
-            );
-            None
+            // A project can set a forbidden `[remote]` field. The global pin
+            // still decides which imported units may be seeded, so keep it.
+            let pin = settings.global_remote_key_id()?;
+            match &pin {
+                Some(key) => eprintln!(
+                    "  {} remote policy invalid ({err:#}); keeping publisher pin {key}",
+                    util::warn(util::GLYPH_WARN)
+                ),
+                None => eprintln!(
+                    "  {} remote policy ignored: {err:#}",
+                    util::warn(util::GLYPH_WARN)
+                ),
+            }
+            Ok(pin.map(settings::RemotePolicy::pin_only).transpose()?)
         }
     }
 }

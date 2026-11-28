@@ -17,7 +17,9 @@ use super::layout::{
     GENERATION_MARKER, ensure_store_root, store_is_shared_mount, store_lock_path,
     unit_name_matches, units_dir, write_marker,
 };
-use super::manifest::{FileEntry, Manifest, UnitEntry, load_manifest_at, save_manifest};
+use super::manifest::{
+    FileEntry, Manifest, SupersededFile, UnitEntry, load_manifest_at, save_manifest,
+};
 
 // ── harvest ─────────────────────────────────────────────────────────────────
 
@@ -384,7 +386,7 @@ pub fn harvest_with_trust(
             if let Some(old) = old {
                 retired.push((units.join(&plan.unit.dir_name), old));
             }
-            let entry = UnitEntry {
+            let mut entry = UnitEntry {
                 origin: None,
                 name: plan.unit.dir_name.clone(),
                 profile: plan.unit.profile.clone(),
@@ -393,10 +395,34 @@ pub fn harvest_with_trust(
                 version: plan.version.clone(),
                 stamp: plan.stamp,
                 layout: Some(plan.unit.layout),
+                superseded: Vec::new(),
                 files: entries,
             };
             match manifest_index.get(&entry.name).copied() {
                 Some(slot) => {
+                    // A local rebuild can replace a unit that was imported
+                    // from a publisher. Keep the old fingerprints so a reused
+                    // view drops the remote bytes instead of treating them as
+                    // the fresh build.
+                    let existing = &manifest.units[slot];
+                    if existing.origin.is_some() && existing.hash != entry.hash {
+                        entry.superseded = existing.superseded.clone();
+                        entry.superseded.extend(
+                            existing
+                                .files
+                                .iter()
+                                .filter(|file| !file.sha256.is_empty())
+                                .map(|file| SupersededFile {
+                                    dest: file.dest.clone(),
+                                    size: file.size,
+                                    sha256: file.sha256.clone(),
+                                }),
+                        );
+                        entry
+                            .superseded
+                            .sort_by(|a, b| a.dest.cmp(&b.dest).then(a.sha256.cmp(&b.sha256)));
+                        entry.superseded.dedup();
+                    }
                     manifest.units[slot] = entry;
                     report.refreshed += 1;
                 }

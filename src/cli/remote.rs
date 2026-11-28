@@ -226,7 +226,27 @@ fn fetch_remote_pointer(
     // trusted local publisher state (the active key or a staged rotation
     // candidate), never from the bucket.
     let verify_key = match expected_public_key.or(pinned_key) {
-        Some(key) => key.to_string(),
+        Some(key) => match pointer.verify_signature(key) {
+            Ok(()) => key.to_string(),
+            // A rotation can commit the pointer before the candidate is
+            // promoted. The candidate is trusted local state, so use its key
+            // for this verification and let `remote::publish` heal the split.
+            // An explicit `--expect-key-id` stays strict.
+            Err(err) if expected_public_key.is_none() => {
+                match remote::publisher_public_key(url, publisher_state, &pointer.key_id)? {
+                    Some(local) => local,
+                    None => {
+                        return Err(err).with_context(|| {
+                            format!(
+                                "the remote index is signed by {}, not the pinned key",
+                                pointer.key_id
+                            )
+                        });
+                    }
+                }
+            }
+            Err(err) => return Err(err),
+        },
         None => remote::publisher_public_key(url, publisher_state, &pointer.key_id)?.context(
             "a remote index exists; verifying it needs the full publisher public key \
                  (64 hex, not a short key id) via --expect-key-id, `setup --remote-key`, \

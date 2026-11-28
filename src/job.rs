@@ -50,7 +50,18 @@ pub fn work_root(build_root: &Path) -> PathBuf {
 /// let harvest sign a dir whose marker was removed.
 pub fn work_root_for(build_root: &Path) -> PathBuf {
     if let Some(root) = WORK_ROOT_OVERRIDE.get() {
-        return root.clone();
+        // The override only governs directories it actually contains. A job
+        // under another root must still prove its own root from its sibling
+        // record or retained lock, otherwise an override would hide the job
+        // evidence and let a missing marker look like a shared build dir.
+        let inside = build_root.starts_with(root)
+            || std::fs::canonicalize(root).is_ok_and(|canonical_root| {
+                std::fs::canonicalize(build_root)
+                    .is_ok_and(|canonical| canonical.starts_with(&canonical_root))
+            });
+        if inside {
+            return root.clone();
+        }
     }
     if let Some(parent) = build_root.parent()
         && let Some(id) = build_root

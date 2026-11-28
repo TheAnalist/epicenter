@@ -565,9 +565,14 @@ pub fn restore_with(
     // Select units once. `already` is a pure read of the view, so it is safe
     // to decide before any worker starts.
     let mut jobs: Vec<(usize, &UnitEntry)> = Vec::new();
+    // Every destination a trusted entry can supply, whether or not the memo
+    // lets it skip. Revoked cleanup must not delete a path that a freshly
+    // trusted unit still owns.
+    let mut protected: std::collections::HashSet<String> = std::collections::HashSet::new();
     // Revoked entries are never seeded. A reused view may still hold their
     // files, so remove the exact recorded bytes below (after selection).
     let mut revoked: Vec<&UnitEntry> = Vec::new();
+    let mut eligible: Vec<(usize, &UnitEntry)> = Vec::new();
     for (at, entry) in manifest.units.iter().enumerate() {
         if let Some(pin) = pinned_key_id
             && let Some(origin) = &entry.origin
@@ -577,6 +582,7 @@ pub fn restore_with(
             revoked.push(entry);
             continue;
         }
+        protected.extend(entry.files.iter().map(|file| dest_key(entry, file)));
         if let Some(query) = unit_filter {
             if !unit_name_matches(&entry.name, query) {
                 continue;
@@ -602,10 +608,22 @@ pub fn restore_with(
                 continue;
             }
         }
+        eligible.push((at, entry));
+    }
+
+    for (at, entry) in eligible {
+        // Replacing a revoked unit removes the old manifest entry, so the
+        // revoked-cleanup path no longer sees its files. Drop the recorded
+        // old bytes first; a dry run reports the unit as needing a restore
+        // instead of mutating the view.
+        let stale = !entry.superseded.is_empty()
+            && !dry_run
+            && remove_superseded_artifacts(view_root, entry, &protected, &mut report);
+        let pending_cleanup = !entry.superseded.is_empty() && dry_run;
         // A fresh memo only proves the files already present in the view. If
         // the vault lost one of the recorded sources, restoring the unit must
         // still happen so the missing files are reported and the rest landed.
-        if memo_can_skip(view_root, &units, &generation_root, entry) {
+        if !stale && !pending_cleanup && memo_can_skip(view_root, &units, &generation_root, entry) {
             report.units_already += 1;
             continue;
         }
@@ -613,14 +631,10 @@ pub fn restore_with(
     }
 
     if !dry_run && !revoked.is_empty() {
-        // Do not delete a destination a selected (re-trusted) unit supplies.
-        let selected: std::collections::HashSet<String> = jobs
-            .iter()
-            .flat_map(|(_, entry)| entry.files.iter().map(|file| dest_key(entry, file)))
-            .collect();
+        // Do not delete a destination a trusted unit supplies.
         for entry in revoked {
             for file in &entry.files {
-                if selected.contains(&dest_key(entry, file)) {
+                if protected.contains(&dest_key(entry, file)) {
                     continue;
                 }
                 remove_revoked_artifact(view_root, entry, file, &mut report);
@@ -711,15 +725,68 @@ fn remove_revoked_artifact(
     if !meta.is_file() || meta.len() != file.size {
         return;
     }
-    if util::sha256_file(&dst).is_ok_and(|found| found == file.sha256)
-        && let Err(err) = util::remove_file(view_root, &dst)
-    {
-        report.errors += 1;
-        eprintln!(
-            "restore: removing revoked artifact {}: {err:#}",
-            dst.display()
-        );
+    if util::sha256_file(&dst).is_ok_and(|found| found == file.sha256) {
+        match util::remove_file(view_root, &dst) {
+            Ok(()) => {}
+            // A concurrent restore may have removed it already.
+            Err(err) if util::is_not_found(&err) => {}
+            Err(err) => {
+                // Known revoked bytes that cannot be removed stay usable, so
+                // refuse to run the child over this view.
+                report.fatal_errors += 1;
+                eprintln!(
+                    "restore: removing revoked artifact {}: {err:#}",
+                    dst.display()
+                );
+            }
+        }
     }
+}
+
+/// Remove bytes a replaced publisher key left at the same destination.
+/// Returns true when a destination the current entry also supplies was stale,
+/// so the memo shortcut cannot claim the unit is current.
+fn remove_superseded_artifacts(
+    view_root: &Path,
+    entry: &UnitEntry,
+    protected: &std::collections::HashSet<String>,
+    report: &mut RestoreReport,
+) -> bool {
+    let mut forced = false;
+    for old in &entry.superseded {
+        let key = dest_key_with(&entry.profile, &old.dest, cfg!(windows));
+        let current = entry.files.iter().find(|file| dest_key(entry, file) == key);
+        // Another trusted unit may own this destination. When the replacement
+        // supplies it too, its bytes are the ones that must win.
+        if protected.contains(&key) && current.is_none() {
+            continue;
+        }
+        if current.is_some_and(|file| file.sha256 == old.sha256) {
+            continue;
+        }
+        let dst = view_root.join(&entry.profile).join(&old.dest);
+        let Ok(meta) = util::metadata_nofollow(&dst) else {
+            continue;
+        };
+        if !meta.is_file() || meta.len() != old.size {
+            continue;
+        }
+        if !util::sha256_file(&dst).is_ok_and(|found| found == old.sha256) {
+            continue;
+        }
+        match util::remove_file(view_root, &dst) {
+            Ok(()) => forced |= current.is_some(),
+            Err(err) if util::is_not_found(&err) => {}
+            Err(err) => {
+                report.fatal_errors += 1;
+                eprintln!(
+                    "restore: removing superseded artifact {}: {err:#}",
+                    dst.display()
+                );
+            }
+        }
+    }
+    forced
 }
 
 /// Windows view paths compare case-insensitively, so two units must reserve
@@ -1205,6 +1272,7 @@ pub(crate) fn read_small_regular(path: &Path) -> Option<String> {
 
 #[cfg(test)]
 mod tests {
+    use super::super::manifest::SupersededFile;
     use super::*;
 
     fn file_entry(path: &str, dest: &str) -> FileEntry {
@@ -1228,6 +1296,7 @@ mod tests {
             version: None,
             stamp: 0,
             layout: None,
+            superseded: Vec::new(),
             files,
         }
     }
@@ -1240,6 +1309,49 @@ mod tests {
             shared_mount: false,
             private_store: true,
         }
+    }
+
+    #[test]
+    fn superseded_bytes_are_removed_and_force_a_restore() -> Result<()> {
+        let view = tempfile::tempdir()?;
+        let dst = view.path().join("debug").join("deps").join("demo.rlib");
+        std::fs::create_dir_all(dst.parent().unwrap())?;
+        let old_bytes = b"old publisher bytes";
+        std::fs::write(&dst, old_bytes)?;
+        let old_hash = util::sha256_file(&dst)?;
+
+        let mut entry = unit(
+            "demo-0000000000000001",
+            vec![FileEntry {
+                path: "deps/demo.rlib".into(),
+                dest: "deps/demo.rlib".into(),
+                size: 4,
+                sha256: "11".repeat(32),
+                role: "artifact".into(),
+                object: None,
+            }],
+        );
+        entry.superseded.push(SupersededFile {
+            dest: "deps/demo.rlib".into(),
+            size: old_bytes.len() as u64,
+            sha256: old_hash,
+        });
+
+        let protected: std::collections::HashSet<String> = entry
+            .files
+            .iter()
+            .map(|file| dest_key(&entry, file))
+            .collect();
+        let mut report = RestoreReport::default();
+        assert!(remove_superseded_artifacts(
+            view.path(),
+            &entry,
+            &protected,
+            &mut report
+        ));
+        assert!(!dst.exists(), "the replaced key's bytes are gone");
+        assert_eq!(report.fatal_errors, 0);
+        Ok(())
     }
 
     #[test]

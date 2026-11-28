@@ -80,7 +80,14 @@ impl FileLock {
         // Bounded so a writer that recreates the name forever fails closed.
         const ATTEMPTS: usize = 8;
         for _ in 0..ATTEMPTS {
-            let file = open_lock_file(path)?;
+            // The idle sentinel can be unlinked between `create_new` returning
+            // `AlreadyExists` and the fallback open. That is a retryable race,
+            // not a broken lock file.
+            let file = match open_lock_file(path) {
+                Ok(file) => file,
+                Err(err) if crate::util::is_not_found(&err) => continue,
+                Err(err) => return Err(err),
+            };
             loop {
                 match file.try_lock() {
                     Ok(()) => break,

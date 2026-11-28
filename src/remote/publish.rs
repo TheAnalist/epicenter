@@ -130,7 +130,6 @@ pub fn publish(request: &PublishRequest<'_>) -> Result<PublishOutcome> {
         endpoints.push(reader_url);
     }
 
-    let bucket = bucket_name(&url)?.to_string();
     let out_dir = match request.out_dir {
         Some(path) => path.to_path_buf(),
         None => crate::paths::state_dir()?
@@ -205,7 +204,7 @@ pub fn publish(request: &PublishRequest<'_>) -> Result<PublishOutcome> {
     }
     let identity = resolve_identity_confirmed(
         &state_dir,
-        &bucket,
+        &url,
         current_key_id,
         request.expect_key_id,
         request.rotate_key,
@@ -219,7 +218,15 @@ pub fn publish(request: &PublishRequest<'_>) -> Result<PublishOutcome> {
             .verify_signature(&identity.public_key)
             .context("the existing staging index does not match the publisher identity")?;
     }
-    let sequence = choose_sequence(request.sequence, current.as_ref())?;
+    // A missing pointer must not restart at 1 when the local checkpoint is
+    // already ahead: the upload would commit and only then be rejected.
+    let sequence = choose_sequence(
+        request.sequence,
+        current.as_ref(),
+        previous
+            .as_ref()
+            .map_or(1, |state| state.sequence.saturating_add(1)),
+    )?;
 
     let lock = match request.lockfile {
         Some(path) => LockIndex::parse(path)
@@ -344,8 +351,17 @@ fn publisher_state_dir(explicit: Option<&Path>) -> Result<PathBuf> {
     Ok(crate::paths::state_dir()?.join("publisher"))
 }
 
-fn key_path(state_dir: &Path, bucket: &str) -> PathBuf {
-    state_dir.join(format!("publisher-{}.key", bucket_id(bucket)))
+/// Active identity path, scoped to the full endpoint. One bucket can host
+/// several prefixes that publish independently; a bucket-wide key would let a
+/// rotation for one prefix replace the identity another pointer still names.
+fn key_path(state_dir: &Path, url: &str) -> PathBuf {
+    state_dir.join(format!("publisher-{}.key", staging_id(url)))
+}
+
+/// Pre-endpoint-scoping key file. Read-only migration source so existing
+/// deployments keep signing with the key their committed pointers name.
+fn legacy_key_path(state_dir: &Path, url: &str) -> Result<PathBuf> {
+    Ok(state_dir.join(format!("publisher-{}.key", bucket_id(bucket_name(url)?))))
 }
 
 /// Public key for `key_id` from trusted local publisher state: the active
@@ -357,13 +373,14 @@ pub fn publisher_public_key(
     key_id: &str,
 ) -> Result<Option<String>> {
     let url = settings::normalize_remote_url(url)?;
-    let bucket = bucket_name(&url)?;
     let state_dir = publisher_state_dir(explicit_state)?;
-    let active = key_path(&state_dir, bucket);
-    for (index, path) in [active.clone(), rotation_path(&active, key_id)]
-        .into_iter()
-        .enumerate()
-    {
+    let active = key_path(&state_dir, &url);
+    let mut candidates = vec![active.clone(), rotation_path(&active, key_id)];
+    if let Ok(legacy) = legacy_key_path(&state_dir, &url) {
+        candidates.push(legacy.clone());
+        candidates.push(rotation_path(&legacy, key_id));
+    }
+    for (index, path) in candidates.into_iter().enumerate() {
         match read_key(&path) {
             Ok(key) => {
                 let identity = identity_from_key(key, false);
@@ -402,14 +419,14 @@ fn rotation_path(path: &Path, key_id: &str) -> PathBuf {
 #[cfg(test)]
 fn resolve_identity(
     state_dir: &Path,
-    bucket: &str,
+    url: &str,
     current_key_id: Option<&str>,
     expected_key_id: Option<&str>,
     rotate: bool,
 ) -> Result<PublisherIdentity> {
     resolve_identity_confirmed(
         state_dir,
-        bucket,
+        url,
         current_key_id,
         expected_key_id,
         rotate,
@@ -423,14 +440,22 @@ fn resolve_identity(
 /// confirmed it.
 fn resolve_identity_confirmed(
     state_dir: &Path,
-    bucket: &str,
+    url: &str,
     current_key_id: Option<&str>,
     expected_key_id: Option<&str>,
     rotate: bool,
     confirmed_pointer: bool,
 ) -> Result<PublisherIdentity> {
     crate::util::create_private_dir_all(state_dir)?;
-    let path = key_path(state_dir, bucket);
+    let path = key_path(state_dir, url);
+    // Existing deployments kept one key per bucket. Adopt it under the
+    // endpoint-scoped name so the key its committed pointers name survives.
+    if matches!(read_key(&path), Err(ref err) if crate::util::is_not_found(err))
+        && let Ok(legacy) = legacy_key_path(state_dir, url)
+        && let Ok(key) = read_key(&legacy)
+    {
+        write_key(&path, &key, false)?;
+    }
 
     if rotate {
         ensure!(
@@ -822,7 +847,11 @@ pub fn record_publish_state(outcome: &PublishOutcome, pointer_etag: Option<Strin
     )
 }
 
-fn choose_sequence(explicit: Option<u64>, current: Option<&IndexPointer>) -> Result<u64> {
+fn choose_sequence(
+    explicit: Option<u64>,
+    current: Option<&IndexPointer>,
+    floor: u64,
+) -> Result<u64> {
     let next = current
         .map(|pointer| {
             pointer
@@ -831,21 +860,21 @@ fn choose_sequence(explicit: Option<u64>, current: Option<&IndexPointer>) -> Res
                 .context("remote index sequence overflow")
         })
         .transpose()?
-        .unwrap_or(1);
-    match explicit {
-        Some(sequence) => {
-            ensure!(sequence > 0, "sequence must start at 1");
-            if let Some(current) = current {
-                ensure!(
-                    sequence > current.sequence,
-                    "sequence {sequence} would not advance past the staged sequence {}",
-                    current.sequence
-                );
-            }
-            Ok(sequence)
-        }
-        None => Ok(next),
+        .unwrap_or(floor);
+    let sequence = explicit.unwrap_or(next);
+    ensure!(sequence > 0, "sequence must start at 1");
+    ensure!(
+        sequence >= floor,
+        "sequence {sequence} must advance past the publisher checkpoint; use at least {floor}"
+    );
+    if let Some(current) = current {
+        ensure!(
+            sequence > current.sequence,
+            "sequence {sequence} would not advance past the staged sequence {}",
+            current.sequence
+        );
     }
+    Ok(sequence)
 }
 
 struct Selection {
@@ -1142,6 +1171,7 @@ mod tests {
                 version: Some("1.0.0".to_string()),
                 stamp: 1,
                 layout: Some(UnitLayout::Classic),
+                superseded: Vec::new(),
                 files,
             },
             dir: package_dir(root, generation, name),
@@ -1229,26 +1259,56 @@ mod tests {
     #[test]
     fn identity_is_created_once_and_refuses_silent_rotation() -> Result<()> {
         let dir = tempfile::tempdir()?;
-        let first = resolve_identity(dir.path(), "bucket", None, None, false)?;
+        let first = resolve_identity(dir.path(), "s3://bucket/prefix", None, None, false)?;
         assert!(first.created);
-        let second = resolve_identity(dir.path(), "bucket", Some(&first.key_id), None, false)?;
+        let second = resolve_identity(
+            dir.path(),
+            "s3://bucket/prefix",
+            Some(&first.key_id),
+            None,
+            false,
+        )?;
         assert!(!second.created);
         assert_eq!(first.key_id, second.key_id);
 
-        let rotated = resolve_identity(dir.path(), "bucket", Some(&first.key_id), None, true)?;
+        let rotated = resolve_identity(
+            dir.path(),
+            "s3://bucket/prefix",
+            Some(&first.key_id),
+            None,
+            true,
+        )?;
         assert!(rotated.created);
         assert_ne!(rotated.key_id, first.key_id);
         // The rotation is only staged: the previous identity still signs.
-        let still_first = resolve_identity(dir.path(), "bucket", Some(&first.key_id), None, false)?;
+        let still_first = resolve_identity(
+            dir.path(),
+            "s3://bucket/prefix",
+            Some(&first.key_id),
+            None,
+            false,
+        )?;
         assert_eq!(still_first.key_id, first.key_id);
         promote_rotation(rotated.rotation.as_ref().expect("staged rotation"))?;
-        let third = resolve_identity(dir.path(), "bucket", Some(&rotated.key_id), None, false)?;
+        let third = resolve_identity(
+            dir.path(),
+            "s3://bucket/prefix",
+            Some(&rotated.key_id),
+            None,
+            false,
+        )?;
         assert_eq!(third.key_id, rotated.key_id);
 
         let other = tempfile::tempdir()?;
-        let err = resolve_identity(other.path(), "bucket", Some(&first.key_id), None, false)
-            .err()
-            .expect("a missing identity with an existing pin must fail");
+        let err = resolve_identity(
+            other.path(),
+            "s3://bucket/prefix",
+            Some(&first.key_id),
+            None,
+            false,
+        )
+        .err()
+        .expect("a missing identity with an existing pin must fail");
         assert!(format!("{err:#}").contains("missing"), "{err:#}");
         Ok(())
     }
@@ -1256,20 +1316,32 @@ mod tests {
     #[test]
     fn staged_rotation_keeps_the_active_key_until_promoted() -> Result<()> {
         let dir = tempfile::tempdir()?;
-        let active_path = key_path(dir.path(), "bucket");
-        let active = resolve_identity(dir.path(), "bucket", None, None, false)?;
+        let active_path = key_path(dir.path(), "s3://bucket/prefix");
+        let active = resolve_identity(dir.path(), "s3://bucket/prefix", None, None, false)?;
         let original = fs::read(&active_path)?;
 
         // A dry run or a failed upload stages the candidate and returns
         // without touching the identity readers already accept.
-        let staged = resolve_identity(dir.path(), "bucket", Some(&active.key_id), None, true)?;
+        let staged = resolve_identity(
+            dir.path(),
+            "s3://bucket/prefix",
+            Some(&active.key_id),
+            None,
+            true,
+        )?;
         assert!(staged.created);
         assert_ne!(staged.key_id, active.key_id);
         assert_eq!(fs::read(&active_path)?, original);
         assert!(rotation_path(&active_path, &staged.key_id).is_file());
 
         // Retrying the ordinary publish still signs with the active identity.
-        let retry = resolve_identity(dir.path(), "bucket", Some(&active.key_id), None, false)?;
+        let retry = resolve_identity(
+            dir.path(),
+            "s3://bucket/prefix",
+            Some(&active.key_id),
+            None,
+            false,
+        )?;
         assert_eq!(retry.key_id, active.key_id);
 
         // Confirming the pointer promotes the candidate exactly once; the
@@ -1280,7 +1352,14 @@ mod tests {
         assert_ne!(fs::read(&active_path)?, original);
         promote_rotation(rotation)?;
         assert_eq!(
-            resolve_identity(dir.path(), "bucket", Some(&staged.key_id), None, false)?.key_id,
+            resolve_identity(
+                dir.path(),
+                "s3://bucket/prefix",
+                Some(&staged.key_id),
+                None,
+                false
+            )?
+            .key_id,
             staged.key_id
         );
         Ok(())
@@ -1289,10 +1368,16 @@ mod tests {
     #[test]
     fn promotion_refuses_a_replaced_candidate() -> Result<()> {
         let dir = tempfile::tempdir()?;
-        let active_path = key_path(dir.path(), "bucket");
-        let active = resolve_identity(dir.path(), "bucket", None, None, false)?;
+        let active_path = key_path(dir.path(), "s3://bucket/prefix");
+        let active = resolve_identity(dir.path(), "s3://bucket/prefix", None, None, false)?;
         let original = fs::read(&active_path)?;
-        let staged = resolve_identity(dir.path(), "bucket", Some(&active.key_id), None, true)?;
+        let staged = resolve_identity(
+            dir.path(),
+            "s3://bucket/prefix",
+            Some(&active.key_id),
+            None,
+            true,
+        )?;
 
         // A different key at the staged path must never become the active
         // identity, even though the outcome believes the pointer confirmed it.
@@ -1310,18 +1395,75 @@ mod tests {
     }
 
     #[test]
+    fn publisher_identity_is_scoped_to_the_endpoint() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let a = resolve_identity(dir.path(), "s3://bucket/a", None, None, false)?;
+        let b = resolve_identity(dir.path(), "s3://bucket/b", None, None, false)?;
+        assert_ne!(a.key_id, b.key_id);
+        assert_ne!(
+            key_path(dir.path(), "s3://bucket/a"),
+            key_path(dir.path(), "s3://bucket/b")
+        );
+
+        let rotated = resolve_identity(dir.path(), "s3://bucket/a", Some(&a.key_id), None, true)?;
+        promote_rotation(rotated.rotation.as_ref().expect("staged rotation"))?;
+        assert_eq!(
+            resolve_identity(dir.path(), "s3://bucket/b", Some(&b.key_id), None, false)?.key_id,
+            b.key_id,
+            "a rotation for one prefix must not replace another prefix's identity"
+        );
+        assert_eq!(
+            publisher_public_key("s3://bucket/b", Some(dir.path()), &b.key_id)?.as_deref(),
+            Some(b.public_key.as_str())
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn legacy_bucket_key_is_adopted_for_existing_pointers() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let url = "s3://bucket/prefix";
+        let key = new_identity()?;
+        write_key(&legacy_key_path(dir.path(), url)?, &key.key, true)?;
+
+        let identity = resolve_identity(dir.path(), url, Some(&key.key_id), None, false)?;
+        assert_eq!(identity.key_id, key.key_id);
+        assert_eq!(
+            publisher_public_key(url, Some(dir.path()), &key.key_id)?.as_deref(),
+            Some(key.public_key.as_str())
+        );
+        assert!(
+            key_path(dir.path(), url).is_file(),
+            "the legacy key is adopted under the endpoint scope"
+        );
+        Ok(())
+    }
+
+    #[test]
     fn concurrent_rotations_keep_their_own_candidates() -> Result<()> {
         let dir = tempfile::tempdir()?;
-        let active_path = key_path(dir.path(), "bucket");
-        let active = resolve_identity(dir.path(), "bucket", None, None, false)?;
+        let active_path = key_path(dir.path(), "s3://bucket/prefix");
+        let active = resolve_identity(dir.path(), "s3://bucket/prefix", None, None, false)?;
 
-        let first = resolve_identity(dir.path(), "bucket", Some(&active.key_id), None, true)?;
+        let first = resolve_identity(
+            dir.path(),
+            "s3://bucket/prefix",
+            Some(&active.key_id),
+            None,
+            true,
+        )?;
         let first_path = rotation_path(&active_path, &first.key_id);
         let first_bytes = fs::read(&first_path)?;
 
         // A second rotation stages its own candidate instead of clobbering the
         // first, which may already be signed into a remote pointer.
-        let second = resolve_identity(dir.path(), "bucket", Some(&active.key_id), None, true)?;
+        let second = resolve_identity(
+            dir.path(),
+            "s3://bucket/prefix",
+            Some(&active.key_id),
+            None,
+            true,
+        )?;
         assert_ne!(second.key_id, first.key_id);
         assert!(rotation_path(&active_path, &second.key_id).is_file());
         assert_eq!(
@@ -1351,16 +1493,22 @@ mod tests {
     #[test]
     fn interrupted_rotation_is_recovered_by_the_next_publish() -> Result<()> {
         let dir = tempfile::tempdir()?;
-        let active_path = key_path(dir.path(), "bucket");
-        let active = resolve_identity(dir.path(), "bucket", None, None, false)?;
+        let active_path = key_path(dir.path(), "s3://bucket/prefix");
+        let active = resolve_identity(dir.path(), "s3://bucket/prefix", None, None, false)?;
         let original = fs::read(&active_path)?;
-        let staged = resolve_identity(dir.path(), "bucket", Some(&active.key_id), None, true)?;
+        let staged = resolve_identity(
+            dir.path(),
+            "s3://bucket/prefix",
+            Some(&active.key_id),
+            None,
+            true,
+        )?;
 
         // The pointer was committed with the candidate key, but the process
         // stopped before promotion: the active key is still the old identity.
         let recovered = resolve_identity_confirmed(
             dir.path(),
-            "bucket",
+            "s3://bucket/prefix",
             Some(&staged.key_id),
             None,
             false,
@@ -1390,13 +1538,13 @@ mod tests {
     #[test]
     fn interrupted_first_rotation_without_an_active_key_is_recovered() -> Result<()> {
         let dir = tempfile::tempdir()?;
-        let active_path = key_path(dir.path(), "bucket");
-        let staged = resolve_identity(dir.path(), "bucket", None, None, true)?;
+        let active_path = key_path(dir.path(), "s3://bucket/prefix");
+        let staged = resolve_identity(dir.path(), "s3://bucket/prefix", None, None, true)?;
         assert!(!active_path.exists());
 
         let recovered = resolve_identity_confirmed(
             dir.path(),
-            "bucket",
+            "s3://bucket/prefix",
             Some(&staged.key_id),
             None,
             false,
@@ -1413,13 +1561,19 @@ mod tests {
     #[test]
     fn persisted_identity_verifies_an_unpinned_pointer() -> Result<()> {
         let dir = tempfile::tempdir()?;
-        let identity = resolve_identity(dir.path(), "bucket", None, None, false)?;
+        let identity = resolve_identity(dir.path(), "s3://bucket/prefix", None, None, false)?;
         assert_eq!(
             publisher_public_key("s3://bucket/prefix", Some(dir.path()), &identity.key_id)?
                 .expect("the active identity"),
             identity.public_key
         );
-        let staged = resolve_identity(dir.path(), "bucket", Some(&identity.key_id), None, true)?;
+        let staged = resolve_identity(
+            dir.path(),
+            "s3://bucket/prefix",
+            Some(&identity.key_id),
+            None,
+            true,
+        )?;
         assert_eq!(
             publisher_public_key("s3://bucket/prefix", Some(dir.path()), &staged.key_id)?
                 .expect("a staged candidate"),
@@ -1439,14 +1593,20 @@ mod tests {
     #[test]
     fn recovery_respects_an_explicit_pin() -> Result<()> {
         let dir = tempfile::tempdir()?;
-        let active_path = key_path(dir.path(), "bucket");
-        let active = resolve_identity(dir.path(), "bucket", None, None, false)?;
+        let active_path = key_path(dir.path(), "s3://bucket/prefix");
+        let active = resolve_identity(dir.path(), "s3://bucket/prefix", None, None, false)?;
         let original = fs::read(&active_path)?;
-        let staged = resolve_identity(dir.path(), "bucket", Some(&active.key_id), None, true)?;
+        let staged = resolve_identity(
+            dir.path(),
+            "s3://bucket/prefix",
+            Some(&active.key_id),
+            None,
+            true,
+        )?;
 
         let err = resolve_identity_confirmed(
             dir.path(),
-            "bucket",
+            "s3://bucket/prefix",
             Some(&staged.key_id),
             Some(&active.key_id),
             false,
@@ -1463,13 +1623,13 @@ mod tests {
     #[test]
     fn recovery_without_a_candidate_keeps_the_error() -> Result<()> {
         let dir = tempfile::tempdir()?;
-        let active_path = key_path(dir.path(), "bucket");
-        let active = resolve_identity(dir.path(), "bucket", None, None, false)?;
+        let active_path = key_path(dir.path(), "s3://bucket/prefix");
+        let active = resolve_identity(dir.path(), "s3://bucket/prefix", None, None, false)?;
         let original = fs::read(&active_path)?;
 
         let err = resolve_identity_confirmed(
             dir.path(),
-            "bucket",
+            "s3://bucket/prefix",
             Some("ed25519:0000000000000000"),
             None,
             false,
@@ -1489,10 +1649,16 @@ mod tests {
     #[test]
     fn recovery_refuses_a_replaced_candidate() -> Result<()> {
         let dir = tempfile::tempdir()?;
-        let active_path = key_path(dir.path(), "bucket");
-        let active = resolve_identity(dir.path(), "bucket", None, None, false)?;
+        let active_path = key_path(dir.path(), "s3://bucket/prefix");
+        let active = resolve_identity(dir.path(), "s3://bucket/prefix", None, None, false)?;
         let original = fs::read(&active_path)?;
-        let staged = resolve_identity(dir.path(), "bucket", Some(&active.key_id), None, true)?;
+        let staged = resolve_identity(
+            dir.path(),
+            "s3://bucket/prefix",
+            Some(&active.key_id),
+            None,
+            true,
+        )?;
 
         let other = new_identity()?;
         write_key(
@@ -1502,7 +1668,7 @@ mod tests {
         )?;
         let err = resolve_identity_confirmed(
             dir.path(),
-            "bucket",
+            "s3://bucket/prefix",
             Some(&staged.key_id),
             None,
             false,
@@ -1558,7 +1724,7 @@ mod tests {
             pointer: rotation.index.pointer().clone(),
             etag: None,
         };
-        let active_path = key_path(&publisher_state, "bucket");
+        let active_path = key_path(&publisher_state, "s3://bucket/prefix");
         assert_ne!(
             identity_from_key(read_key(&active_path)?, false).key_id,
             rotation_pointer.pointer.key_id,
@@ -1605,7 +1771,7 @@ mod tests {
                 let barrier = Arc::clone(&barrier);
                 std::thread::spawn(move || {
                     barrier.wait();
-                    resolve_identity(&root, "bucket", None, None, false)
+                    resolve_identity(&root, "s3://bucket/prefix", None, None, false)
                 })
             })
             .collect();
@@ -1621,7 +1787,7 @@ mod tests {
             }
         }
         assert_eq!(created, 1, "exactly one publisher writes the identity");
-        assert!(key_path(&root, "bucket").is_file());
+        assert!(key_path(&root, "s3://bucket/prefix").is_file());
         Ok(())
     }
 
@@ -1637,9 +1803,12 @@ mod tests {
             body_size: 1,
             signature: String::new(),
         };
-        assert_eq!(choose_sequence(None, Some(&pointer)).unwrap(), 8);
-        assert!(choose_sequence(Some(7), Some(&pointer)).is_err());
-        assert_eq!(choose_sequence(Some(9), Some(&pointer)).unwrap(), 9);
+        assert_eq!(choose_sequence(None, Some(&pointer), 1).unwrap(), 8);
+        assert!(choose_sequence(Some(7), Some(&pointer), 1).is_err());
+        assert_eq!(choose_sequence(Some(9), Some(&pointer), 1).unwrap(), 9);
+        assert_eq!(choose_sequence(None, None, 8).unwrap(), 8);
+        assert_eq!(choose_sequence(Some(8), None, 8).unwrap(), 8);
+        assert!(choose_sequence(Some(7), None, 8).is_err());
     }
 
     #[test]
@@ -1821,6 +1990,7 @@ mod tests {
                 version: Some("1.0.0".to_string()),
                 stamp: 1,
                 layout: Some(UnitLayout::Classic),
+                superseded: Vec::new(),
                 files,
             }],
             mac: String::new(),
@@ -1925,7 +2095,7 @@ mod tests {
         };
 
         let staged = publish(&request)?;
-        let active_path = key_path(&publisher_state, "bucket");
+        let active_path = key_path(&publisher_state, "s3://bucket/prefix");
         assert!(
             !active_path.exists(),
             "a rotation must not commit the active key before the pointer"
@@ -1948,7 +2118,7 @@ mod tests {
         assert_eq!(
             resolve_identity(
                 &publisher_state,
-                "bucket",
+                "s3://bucket/prefix",
                 Some(&candidate.key_id),
                 None,
                 false
@@ -1989,7 +2159,7 @@ mod tests {
             lockfile: Some(&lock_path),
         };
         let staged = publish(&request)?;
-        let active_path = key_path(&publisher_state, "bucket");
+        let active_path = key_path(&publisher_state, "s3://bucket/prefix");
         let candidate = identity_from_key(
             read_key(&rotation_path(&active_path, &staged.index.pointer().key_id))?,
             true,

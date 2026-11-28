@@ -77,7 +77,23 @@ pub struct UnitEntry {
     /// pinned key; with no pin the vault is treated as local state.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub origin: Option<UnitOrigin>,
+    /// Files an earlier publisher key installed for this unit. A reused view
+    /// may still hold those bytes at the same destination, so restore removes
+    /// them before trusting a destination or the memo shortcut.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub superseded: Vec<SupersededFile>,
     pub files: Vec<FileEntry>,
+}
+
+/// One file recorded by the publisher key this entry replaced.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SupersededFile {
+    /// Path relative to the profile dir in a build dir.
+    pub dest: String,
+    pub size: u64,
+    /// SHA-256 of the bytes the replaced key installed.
+    pub sha256: String,
 }
 
 /// The remote publisher an imported unit came from.
@@ -187,6 +203,25 @@ impl UnitEntry {
         let mut paths = std::collections::HashSet::with_capacity(self.files.len());
         if let Some(origin) = &self.origin {
             origin.validate()?;
+        }
+        for old in &self.superseded {
+            canonical_rel(&old.dest, "superseded destination path")?;
+            if old.sha256.len() != 64 || !old.sha256.bytes().all(|byte| byte.is_ascii_hexdigit()) {
+                anyhow::bail!(
+                    "invalid superseded SHA-256 for {} in unit {}",
+                    old.dest,
+                    self.name
+                );
+            }
+            if old.size > util::MAX_FILE_BYTES {
+                anyhow::bail!(
+                    "superseded file {} in unit {} is {} bytes (cap {})",
+                    old.dest,
+                    self.name,
+                    old.size,
+                    util::MAX_FILE_BYTES
+                );
+            }
         }
         for file in &self.files {
             // Key the duplicate check on the path the file is actually written
@@ -521,6 +556,7 @@ mod tests {
             version: None,
             stamp: 1,
             layout: None,
+            superseded: Vec::new(),
             files: vec![FileEntry {
                 path: "lib-demo".into(),
                 dest: "deps/lib-demo".into(),
