@@ -128,7 +128,7 @@ pub fn body_path(root: &Path, sha256: &str) -> Result<PathBuf> {
 /// Endpoint equality for the signed index binding. The URL validator accepts a
 /// single trailing slash, so two spellings of the same endpoint compare equal;
 /// everything else must match the signed value exactly.
-pub(crate) fn same_endpoint(signed: &str, configured: &str) -> bool {
+pub fn same_endpoint(signed: &str, configured: &str) -> bool {
     signed.trim_end_matches('/') == configured.trim_end_matches('/')
 }
 
