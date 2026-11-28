@@ -321,6 +321,13 @@ fn restore_skips_units_imported_under_a_revoked_key() -> Result<()> {
     )?;
     assert_eq!(first.units_linked, 1);
     assert_eq!(first.units_revoked, 0);
+    let manifest = crate::vault::load_manifest(store.path(), &generation)?.expect("manifest");
+    let unit = manifest.units.first().expect("imported unit");
+    let artifact = view
+        .path()
+        .join(&unit.profile)
+        .join(&unit.files.first().expect("artifact").dest);
+    assert!(artifact.is_file(), "the first restore seeds the artifact");
 
     let second = crate::vault::restore_with(
         view.path(),
@@ -336,6 +343,10 @@ fn restore_skips_units_imported_under_a_revoked_key() -> Result<()> {
     )?;
     assert_eq!(second.units_linked, 0);
     assert_eq!(second.units_revoked, 1);
+    assert!(
+        !artifact.exists(),
+        "the revoked artifact is removed from the reused view"
+    );
     Ok(())
 }
 
