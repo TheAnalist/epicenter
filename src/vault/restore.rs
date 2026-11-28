@@ -710,6 +710,7 @@ pub fn restore_with(
                     *at,
                     entry,
                     None,
+                    &removed,
                     dry_run,
                     link_plan,
                 )
@@ -726,6 +727,7 @@ pub fn restore_with(
                         *at,
                         entry,
                         Some(&owners),
+                        &removed,
                         false,
                         link_plan,
                     )
@@ -1029,6 +1031,7 @@ fn restore_unit(
     at: usize,
     entry: &UnitEntry,
     owners: Option<&std::collections::HashMap<String, usize>>,
+    removed: &std::collections::HashSet<String>,
     dry_run: bool,
     link: LinkPlan,
 ) -> RestoreUnitResult {
@@ -1064,7 +1067,11 @@ fn restore_unit(
         // join explicit and reject any symlink in the destination chain.
         let dest_rel = Path::new(&entry.profile).join(&file.dest);
         let dst = view_root.join(&dest_rel);
+        // A dry run simulates the cleanup that a real run performs first, so a
+        // destination it would remove must be planned as a copy, not existing.
+        let simulated_missing = dry_run && removed.contains(&dest_key(entry, file));
         match inspect_destination(&dst) {
+            _ if simulated_missing => {}
             DestinationState::Artifact => {
                 out.files_existing += 1;
                 continue;
@@ -1523,6 +1530,38 @@ mod tests {
     }
 
     #[test]
+    fn dry_run_plans_a_simulated_removal_as_a_copy() -> Result<()> {
+        let view = tempfile::tempdir()?;
+        let units = tempfile::tempdir()?;
+        let generation = tempfile::tempdir()?;
+        let entry = unit(
+            "crate-0000000000000000",
+            vec![file_entry("deps/libcrate.rlib", "deps/libcrate.rlib")],
+        );
+        let dst = view.path().join("debug/deps/libcrate.rlib");
+        std::fs::create_dir_all(dst.parent().unwrap())?;
+        std::fs::write(&dst, b"revoked")?;
+
+        let mut removed = std::collections::HashSet::new();
+        removed.insert(dest_key(&entry, &entry.files[0]));
+        let out = restore_unit(
+            view.path(),
+            units.path(),
+            generation.path(),
+            0,
+            &entry,
+            None,
+            &removed,
+            true,
+            copy_plan(),
+        );
+        assert_eq!(out.files_existing, 0);
+        assert_eq!(out.files_copied + out.files_linked, 1);
+        assert_eq!(out.fatal_errors, 0);
+        Ok(())
+    }
+
+    #[test]
     fn destination_key_folds_case_for_windows_identity() {
         assert_eq!(
             dest_key_with("debug", "deps/Foo.rlib", true),
@@ -1679,6 +1718,7 @@ mod tests {
             0,
             &entry,
             None,
+            &std::collections::HashSet::new(),
             false,
             copy_plan(),
         );
@@ -1705,6 +1745,7 @@ mod tests {
             0,
             &entry,
             None,
+            &std::collections::HashSet::new(),
             false,
             copy_plan(),
         );
@@ -1732,6 +1773,7 @@ mod tests {
             0,
             &entry,
             None,
+            &std::collections::HashSet::new(),
             false,
             copy_plan(),
         );
