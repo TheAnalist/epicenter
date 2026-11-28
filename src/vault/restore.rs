@@ -1115,6 +1115,12 @@ fn restore_unit(
         let linkable = is_linkable_artifact(&file.path, link.policy);
         let shared = linkable;
         if dry_run {
+            // A missing source plans a miss, not a copy, and leaves the
+            // destination available to a later provider that has the bytes.
+            if !source_available(units, generation_root, entry, file) {
+                out.files_missing += 1;
+                continue;
+            }
             installed.insert(key);
             out.touched = true;
             if shared && link.predicts_link() && file.object.is_none() {
@@ -1542,10 +1548,13 @@ mod tests {
         let view = tempfile::tempdir()?;
         let units = tempfile::tempdir()?;
         let generation = tempfile::tempdir()?;
-        let entry = unit(
-            "crate-0000000000000000",
-            vec![file_entry("deps/libcrate.rlib", "deps/libcrate.rlib")],
-        );
+        let mut file = file_entry("deps/libcrate.rlib", "deps/libcrate.rlib");
+        file.size = 4;
+        file.sha256 = "00".repeat(32);
+        let entry = unit("crate-0000000000000000", vec![file]);
+        let src = units.path().join(&entry.name).join("deps/libcrate.rlib");
+        std::fs::create_dir_all(src.parent().unwrap())?;
+        std::fs::write(&src, b"data")?;
         let dst = view.path().join("debug/deps/libcrate.rlib");
         std::fs::create_dir_all(dst.parent().unwrap())?;
         std::fs::write(&dst, b"revoked")?;
@@ -1585,6 +1594,68 @@ mod tests {
         );
         assert_eq!(second.files_existing, 1);
         assert_eq!(second.files_copied + second.files_linked, 0);
+        Ok(())
+    }
+
+    #[test]
+    fn dry_run_keeps_a_missing_source_destination_for_the_next_provider() -> Result<()> {
+        let view = tempfile::tempdir()?;
+        let units = tempfile::tempdir()?;
+        let generation = tempfile::tempdir()?;
+        let dest = "deps/shared.rlib";
+
+        let mut missing = file_entry("deps/a.rlib", dest);
+        missing.size = 100;
+        missing.sha256 = "00".repeat(32);
+        let first = unit("crate-0000000000000001", vec![missing]);
+
+        let mut present = file_entry("deps/b.rlib", dest);
+        present.size = 4;
+        present.sha256 = "11".repeat(32);
+        let second = unit("crate-0000000000000002", vec![present]);
+        let src = units.path().join(&second.name).join("deps/b.rlib");
+        std::fs::create_dir_all(src.parent().unwrap())?;
+        std::fs::write(&src, b"data")?;
+
+        let dst = view.path().join("debug").join(dest);
+        std::fs::create_dir_all(dst.parent().unwrap())?;
+        std::fs::write(&dst, b"revoked")?;
+
+        let key = dest_key(&first, &first.files[0]);
+        let removed = std::collections::HashSet::from([key.clone()]);
+        let mut installed = std::collections::HashSet::new();
+        let miss = restore_unit(
+            view.path(),
+            units.path(),
+            generation.path(),
+            0,
+            &first,
+            None,
+            &removed,
+            &mut installed,
+            true,
+            copy_plan(),
+        );
+        assert_eq!(miss.files_missing, 1);
+        assert!(
+            installed.is_empty(),
+            "a miss must not reserve the destination"
+        );
+
+        let hit = restore_unit(
+            view.path(),
+            units.path(),
+            generation.path(),
+            1,
+            &second,
+            None,
+            &removed,
+            &mut installed,
+            true,
+            copy_plan(),
+        );
+        assert_eq!(hit.files_copied + hit.files_linked, 1);
+        assert_eq!(hit.bytes, 4);
         Ok(())
     }
 
