@@ -43,9 +43,30 @@ fn reader_does_not_import_when_replay_state_cannot_be_recorded() -> Result<()> {
     })?;
 
     assert_eq!(report.imported, 0);
-    assert!(report.fallback.is_some(), "{report:?}");
+    let reason = report.fallback.as_deref().expect("a fallback reason");
+    assert!(reason.contains("lock"), "unexpected reason: {reason}");
     assert!(crate::vault::stored_units(store.path())?.is_empty());
     assert!(state::load_state_at(state.path(), &policy)?.is_none());
+
+    // Removing only the obstruction lets the same request import.
+    fs::remove_dir(&lock_path)?;
+    let retry = fetch_and_import(&FetchRequest {
+        remote: &policy,
+        source: &DirSource::new(source.path()),
+        store_root: store.path(),
+        state_root: Some(state.path()),
+        packages: None,
+        selector: None,
+        layout: None,
+        profile: None,
+        unit_filter: None,
+        local: Some(&local),
+        generation: Some(&generation),
+        now,
+        dry_run: false,
+    })?;
+    assert_eq!(retry.imported, 1, "{:?}", retry.fallback);
+    assert!(retry.fallback.is_none());
     Ok(())
 }
 
@@ -251,6 +272,70 @@ fn reader_imports_and_restores_verified_units() -> Result<()> {
         fs::read(view.path().join("debug/deps/libdemo.rlib"))?,
         b"artifact bytes"
     );
+    Ok(())
+}
+
+#[test]
+fn restore_skips_units_imported_under_a_revoked_key() -> Result<()> {
+    let cache = tempfile::tempdir()?;
+    let store = tempfile::tempdir()?;
+    let view = tempfile::tempdir()?;
+    let state = tempfile::tempdir()?;
+    let key = signing_key(30);
+    let local = LocalEnvironment::gather()?;
+    let now = now_secs();
+    let policy = policy_at(&public_key(&key), cache.path());
+    let generation = crate::vault::parity_key()?;
+    let (source, _index) = prepared_source(&key, now, RemoteTier::Libraries, &local, |root| {
+        Ok(vec![lib_unit(root)?])
+    })?;
+    let report = fetch_and_import(&FetchRequest {
+        remote: &policy,
+        source: &DirSource::new(source.path()),
+        store_root: store.path(),
+        state_root: Some(state.path()),
+        packages: None,
+        selector: None,
+        layout: None,
+        profile: None,
+        unit_filter: None,
+        local: Some(&local),
+        generation: Some(&generation),
+        now,
+        dry_run: false,
+    })?;
+    assert_eq!(report.imported, 1, "{:?}", report.fallback);
+
+    let pinned = policy.key_id.clone().expect("policy key id");
+    let first = crate::vault::restore_with(
+        view.path(),
+        store.path(),
+        None,
+        None,
+        None,
+        None,
+        None,
+        false,
+        crate::settings::LinkPolicy::Copy,
+        Some(&pinned),
+    )?;
+    assert_eq!(first.units_linked, 1);
+    assert_eq!(first.units_revoked, 0);
+
+    let second = crate::vault::restore_with(
+        view.path(),
+        store.path(),
+        None,
+        None,
+        None,
+        None,
+        None,
+        false,
+        crate::settings::LinkPolicy::Copy,
+        Some("ed25519:ffffffffffffffff"),
+    )?;
+    assert_eq!(second.units_linked, 0);
+    assert_eq!(second.units_revoked, 1);
     Ok(())
 }
 
@@ -677,9 +762,25 @@ fn reader_copies_across_filesystems() -> Result<()> {
     if !shm.is_dir() {
         return Ok(());
     }
-    let cache = tempfile::Builder::new()
+    let cache = match tempfile::Builder::new()
         .prefix("epicenter-remote-")
-        .tempdir_in(shm)?;
+        .tempdir_in(shm)
+    {
+        Ok(dir) => dir,
+        // A read-only or inaccessible /dev/shm is an unavailable prerequisite,
+        // not a failure of the code under test.
+        Err(err)
+            if matches!(
+                err.kind(),
+                std::io::ErrorKind::PermissionDenied
+                    | std::io::ErrorKind::ReadOnlyFilesystem
+                    | std::io::ErrorKind::NotFound
+            ) =>
+        {
+            return Ok(());
+        }
+        Err(err) => return Err(err.into()),
+    };
     let store = tempfile::tempdir()?;
     if fs::metadata(cache.path())?.dev() == fs::metadata(store.path())?.dev() {
         return Ok(());
@@ -769,6 +870,12 @@ fn reader_skips_blobs_when_the_generation_is_already_present() -> Result<()> {
         .imported,
         1
     );
+    // The warm path must not depend on cached blobs either.
+    let endpoint = crate::remote::cache::endpoint_root(&policy)?;
+    let blobs = endpoint.join(BLOBS_DIR);
+    if blobs.is_dir() {
+        fs::remove_dir_all(&blobs)?;
+    }
     let warm = fetch_and_import(&FetchRequest {
         remote: &policy,
         source: &NoBlobSource { inner: &dir_source },

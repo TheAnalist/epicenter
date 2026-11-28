@@ -50,7 +50,9 @@ pub use index::{
     IndexBody, IndexPointer, PublisherMetadata, PublisherReport, SignedIndex, VerifiedIndex,
     make_index, publisher_report, read_index_tree, verify_body, verify_index, write_index_tree,
 };
-pub use publish::{PublishOutcome, PublishRequest, publish, record_publish_state};
+pub use publish::{
+    PublishOutcome, PublishRequest, publish, publisher_public_key, record_publish_state,
+};
 pub use reader::{FetchReport, FetchRequest, fetch_and_import, preview};
 pub use schema::{
     Compatibility, Compression, FileRole, LocalEnvironment, Mismatch, RegistryIdentity, RemoteFile,

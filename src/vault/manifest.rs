@@ -72,8 +72,9 @@ pub struct UnitEntry {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub layout: Option<fingerprint::UnitLayout>,
     /// Remote publisher that supplied these bytes. `None` means the unit was
-    /// harvested on this host. Restore never seeds an entry whose origin key
-    /// is not the currently pinned publisher key.
+    /// harvested on this host. When a remote policy (and therefore a pin) is
+    /// configured, restore never seeds an entry whose origin key is not the
+    /// pinned key; with no pin the vault is treated as local state.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub origin: Option<UnitOrigin>,
     pub files: Vec<FileEntry>,

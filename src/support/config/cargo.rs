@@ -44,6 +44,13 @@ pub(super) fn key_matches(candidate: &str, key: &str) -> bool {
     bare_key(candidate) == key
 }
 
+/// A table header with any trailing TOML comment removed, normalized for
+/// comparison (`[build] # note` is still the `[build]` table).
+pub(super) fn table_header(line: &str) -> Option<String> {
+    let header = strip_toml_comment(line.trim()).trim();
+    (header.starts_with('[') && header.ends_with(']')).then(|| header.replace([' ', '\t'], ""))
+}
+
 /// Cargo's *global* config file: `$CARGO_HOME/config.toml`.
 /// Settings there apply to every project on the machine.
 pub fn cargo_config_path() -> Result<PathBuf> {
@@ -69,7 +76,14 @@ pub(super) fn cargo_config_path_in(cargo_home: &Path) -> Result<PathBuf> {
         crate::util::TrustPolicy::NoForeignWrite,
         "CARGO_HOME",
     )?;
-    let path = cargo_home.join("config.toml");
+    // Cargo reads `config` before `config.toml` when both exist; target the
+    // file Cargo actually uses so setup and revert agree with it.
+    let legacy = cargo_home.join("config");
+    let path = if crate::util::metadata_nofollow(&legacy).is_ok() {
+        legacy
+    } else {
+        cargo_home.join("config.toml")
+    };
     if path.is_relative() {
         anyhow::bail!(
             "global cargo config path is relative ({}) — set an absolute CARGO_HOME",
@@ -126,7 +140,7 @@ fn dotted_build_line(lines: &[String], key: &str) -> Option<usize> {
     let dotted = format!("build.{key}");
     for (index, line) in lines.iter().enumerate() {
         let trimmed = line.trim();
-        if trimmed.starts_with('[') && trimmed.ends_with(']') {
+        if table_header(trimmed).is_some() {
             return None;
         }
         if trimmed
@@ -146,8 +160,8 @@ fn drop_build_key_lines(lines: &mut Vec<String>, key: &str) -> bool {
     let mut removed = false;
     lines.retain(|line| {
         let trimmed = line.trim();
-        if trimmed.starts_with('[') && trimmed.ends_with(']') {
-            in_build = trimmed.replace([' ', '\t'], "") == "[build]";
+        if let Some(header) = table_header(trimmed) {
+            in_build = header == "[build]";
             return true;
         }
         let doomed = in_build
@@ -172,7 +186,7 @@ fn set_build_table_key(
     let mut j = header + 1;
     while j < lines.len() {
         let t = lines[j].trim();
-        if t.starts_with('[') && t.ends_with(']') {
+        if table_header(t).is_some() {
             break;
         }
         if t.split_once('=').is_some_and(|(k, _)| key_matches(k, key)) {
@@ -211,7 +225,7 @@ pub(super) fn set_build_key(text: &mut String, key: &str, value: &str, is_bool: 
     // would also match comments or sub-table names.
     let header = lines
         .iter()
-        .position(|l| l.trim().replace([' ', '\t'], "") == "[build]");
+        .position(|l| table_header(l.trim()).as_deref() == Some("[build]"));
 
     let mut repaired = false;
     let edit = if let Some(index) = dotted_build_line(&lines, key) {
@@ -285,7 +299,9 @@ pub(super) fn read_build_key(text: &str, key: &str) -> Option<String> {
 
 /// Is this line the `[target.<triple>]` header (plain or TOML-quoted)?
 fn is_target_header(line: &str, target: &str) -> bool {
-    let compact = line.trim().replace([' ', '\t'], "");
+    let Some(compact) = table_header(line) else {
+        return false;
+    };
     compact == format!("[target.{target}]")
         || compact == format!("[target.\"{target}\"]")
         || compact == format!("[target.'{target}']")
@@ -293,7 +309,7 @@ fn is_target_header(line: &str, target: &str) -> bool {
 
 /// The triple from a `[target.<triple>]` header (plain or quoted), if any.
 fn target_table_name(line: &str) -> Option<String> {
-    let compact = line.trim().replace([' ', '\t'], "");
+    let compact = table_header(line)?;
     let rest = compact.strip_prefix("[target.")?.strip_suffix(']')?;
     Some(rest.trim_matches('"').trim_matches('\'').to_string())
 }
@@ -413,7 +429,7 @@ pub(super) fn set_target_rustflags(
         let mut end = header + 1;
         while end < lines.len() {
             let trimmed = lines[end].trim();
-            if trimmed.starts_with('[') && trimmed.ends_with(']') {
+            if table_header(trimmed).is_some() {
                 break;
             }
             if let Some((key, value)) = trimmed.split_once('=') {
@@ -464,7 +480,7 @@ pub(super) fn remove_target_rustflags(
     let mut conflict = false;
     for line in text.lines() {
         let trimmed = line.trim();
-        if trimmed.starts_with('[') && trimmed.ends_with(']') {
+        if table_header(trimmed).is_some() {
             in_table = is_target_header(line, target);
             out.push(line.to_string());
             continue;
@@ -504,7 +520,7 @@ pub(super) fn managed_targets(text: &str) -> Vec<String> {
     let mut current = None;
     for line in text.lines() {
         let trimmed = line.trim();
-        if trimmed.starts_with('[') && trimmed.ends_with(']') {
+        if table_header(trimmed).is_some() {
             current = target_table_name(trimmed);
             continue;
         }
@@ -574,9 +590,9 @@ pub fn read_table_key(text: &str, table: &str, key: &str) -> Option<String> {
     let mut at_root = true;
     for line in text.lines() {
         let trimmed = line.trim();
-        if trimmed.starts_with('[') && trimmed.ends_with(']') {
+        if let Some(name) = table_header(trimmed) {
             at_root = false;
-            in_table = trimmed.replace([' ', '\t'], "") == header;
+            in_table = name == header;
             continue;
         }
         let candidate = trimmed.split_once('=').map(|(k, _)| k.trim());
@@ -602,12 +618,16 @@ pub fn read_table_key(text: &str, table: &str, key: &str) -> Option<String> {
 
 fn clean_toml_value(value: &str) -> String {
     let value = strip_toml_comment(value).trim();
-    let value = value
-        .strip_prefix('\'')
-        .and_then(|v| v.strip_suffix('\''))
-        .or_else(|| value.strip_prefix('"').and_then(|v| v.strip_suffix('"')))
-        .unwrap_or(value);
-    value.trim().to_string()
+    // Parse quoted values with TOML semantics so `"C:\\cache"` and
+    // `'C:\cache'` resolve to the same path; unquoted values stay verbatim.
+    if (value.starts_with('"') || value.starts_with('\''))
+        && let Ok(toml::Value::Table(mut document)) =
+            format!("value = {value}").parse::<toml::Value>()
+        && let Some(toml::Value::String(parsed)) = document.remove("value")
+    {
+        return parsed;
+    }
+    value.to_string()
 }
 
 /// Look up a key in any table of Cargo's *global* config file.
@@ -990,6 +1010,42 @@ mod tests {
         assert!(!src.contains("rustc-wrapper"));
         assert!(src.contains("build.build-dir = '/c'"), "got:\n{src}");
         assert_eq!(read_build_key(&src, "rustc-wrapper"), None);
+    }
+
+    #[test]
+    fn commented_headers_stay_one_table_and_escapes_parse() {
+        let mut src = "[build] # cache settings\nbuild-dir = '/old'\n\n[target.x86_64-unknown-linux-gnu] # host\nlinker = 'clang'\n".to_string();
+        assert_eq!(
+            set_build_key(&mut src, "build-dir", "/new", false),
+            CargoEdit::Replaced
+        );
+        assert_eq!(src.matches("[build]").count(), 1);
+        assert!(src.contains("[build] # cache settings"), "got:\n{src}");
+
+        let literal = r#"["-C", "link-arg=-fuse-ld=lld"]"#;
+        let (edit, _) = set_target_rustflags(&mut src, "x86_64-unknown-linux-gnu", literal, &[]);
+        assert_ne!(edit, CargoEdit::Appended, "the commented header is reused");
+        assert_eq!(src.matches("[target.x86_64-unknown-linux-gnu]").count(), 1);
+
+        assert_eq!(clean_toml_value(r#""C:\\cache""#), r"C:\cache");
+        assert_eq!(clean_toml_value(r"'C:\cache'"), r"C:\cache");
+    }
+
+    #[test]
+    fn extensionless_cargo_config_wins() -> Result<()> {
+        let home = tempfile::tempdir()?;
+        std::fs::write(home.path().join("config.toml"), "[build]\n")?;
+        std::fs::write(home.path().join("config"), "[build]\n")?;
+        assert_eq!(
+            cargo_config_path_in(home.path())?,
+            home.path().join("config")
+        );
+        std::fs::remove_file(home.path().join("config"))?;
+        assert_eq!(
+            cargo_config_path_in(home.path())?,
+            home.path().join("config.toml")
+        );
+        Ok(())
     }
 
     #[test]

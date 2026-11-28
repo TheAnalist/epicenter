@@ -61,6 +61,8 @@ pub(super) fn cmd_publish(args: &PublishArgs, settings: &settings::Settings) -> 
         &source,
         expected_public_key,
         policy.publisher_key.as_deref(),
+        &url,
+        args.publisher_state.as_deref(),
     )?;
 
     let outcome = remote::publish(&remote::PublishRequest {
@@ -212,17 +214,26 @@ fn fetch_remote_pointer(
     source: &dyn remote::RemoteSource,
     expected_public_key: Option<&str>,
     pinned_key: Option<&str>,
+    url: &str,
+    publisher_state: Option<&std::path::Path>,
 ) -> Result<Option<remote::RemotePointer>> {
     let Some(fetched) = source.fetch_pointer_optional()? else {
         return Ok(None);
     };
     let pointer: remote::IndexPointer =
         serde_json::from_slice(&fetched.bytes).context("parsing the remote index pointer")?;
-    let verify_key = expected_public_key.or(pinned_key).context(
-        "a remote index exists; verifying it needs the full publisher public key \
-         (64 hex, not a short key id) via --expect-key-id or `setup --remote-key`",
-    )?;
-    pointer.verify_signature(verify_key)?;
+    // No pin configured: the key that signed the pointer must still come from
+    // trusted local publisher state (the active key or a staged rotation
+    // candidate), never from the bucket.
+    let verify_key = match expected_public_key.or(pinned_key) {
+        Some(key) => key.to_string(),
+        None => remote::publisher_public_key(url, publisher_state, &pointer.key_id)?.context(
+            "a remote index exists; verifying it needs the full publisher public key \
+                 (64 hex, not a short key id) via --expect-key-id, `setup --remote-key`, \
+                 or the persistent publisher state directory",
+        )?,
+    };
+    pointer.verify_signature(&verify_key)?;
     Ok(Some(remote::RemotePointer {
         pointer,
         etag: fetched.etag,
@@ -452,7 +463,7 @@ pub(super) fn cmd_restore(
                 util::dim(&format!("{:<13}", "remote"))
             );
         }
-    } else if let Some(policy) = remote.filter(|policy| policy.enabled) {
+    } else if !no_remote && let Some(policy) = remote.filter(|policy| policy.enabled) {
         if packages.is_none() {
             println!(
                 "  {} skipped: no readable Cargo.lock",
@@ -719,7 +730,9 @@ mod tests {
         // A clean miss is `None` so an interrupted first upload (which leaves
         // `publisher.json` but no `index.json`) retries at sequence 1. Only
         // `remote::publish` consults the committed publisher state.
-        assert!(fetch_remote_pointer(&EmptySource, None, None)?.is_none());
+        assert!(
+            fetch_remote_pointer(&EmptySource, None, None, "s3://bucket/prefix", None)?.is_none()
+        );
         Ok(())
     }
 

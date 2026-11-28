@@ -41,6 +41,32 @@ pub fn work_root(build_root: &Path) -> PathBuf {
         .unwrap_or_else(|| build_root.parent().unwrap_or(build_root).join("work"))
 }
 
+/// The work root that actually contains `build_root`.
+///
+/// Library callers may never install the CLI override. A job dir still proves
+/// its own root: the marker, the exec record, or the per-job lock sits in the
+/// directory that contains it. Falling back to the build-sibling guess would
+/// misclassify a job under a custom `--work-root` as an ordinary build dir and
+/// let harvest sign a dir whose marker was removed.
+pub fn work_root_for(build_root: &Path) -> PathBuf {
+    if let Some(root) = WORK_ROOT_OVERRIDE.get() {
+        return root.clone();
+    }
+    if let Some(parent) = build_root.parent()
+        && let Some(id) = build_root
+            .file_name()
+            .map(|name| name.to_string_lossy().into_owned())
+    {
+        let recorded = record_path(parent, &id).exists()
+            || parent.join(format!(".lock-{id}")).exists()
+            || job_marker_path(build_root).exists();
+        if recorded {
+            return parent.to_path_buf();
+        }
+    }
+    work_root(build_root)
+}
+
 fn job_marker_path(work_dir: &Path) -> PathBuf {
     work_dir.join(JOB_MARKER)
 }
@@ -539,6 +565,26 @@ mod tests {
             }
             _ => panic!("a capped record must still load"),
         }
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod work_root_tests {
+    use super::*;
+
+    #[test]
+    fn a_job_dir_proves_its_own_work_root() -> Result<()> {
+        let root = tempfile::tempdir()?;
+        let job = root.path().join("custom-job");
+        std::fs::create_dir_all(&job)?;
+        std::fs::write(job.join(JOB_MARKER), format!("{JOB_MARKER_VERSION}\n00\n"))?;
+        assert_eq!(work_root_for(&job), root.path());
+        // An unmarked job still proves the root through its per-job lock.
+        let unmarked = root.path().join("unmarked-job");
+        std::fs::create_dir_all(&unmarked)?;
+        std::fs::write(root.path().join(".lock-unmarked-job"), b"")?;
+        assert_eq!(work_root_for(&unmarked), root.path());
         Ok(())
     }
 }

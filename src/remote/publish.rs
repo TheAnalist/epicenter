@@ -203,12 +203,13 @@ pub fn publish(request: &PublishRequest<'_>) -> Result<PublishOutcome> {
             );
         }
     }
-    let identity = resolve_identity(
+    let identity = resolve_identity_confirmed(
         &state_dir,
         &bucket,
         current_key_id,
         request.expect_key_id,
         request.rotate_key,
+        request.current.is_some(),
     )?;
     let rotation = identity.rotation.clone();
     if let Some(pointer) = &current
@@ -347,6 +348,42 @@ fn key_path(state_dir: &Path, bucket: &str) -> PathBuf {
     state_dir.join(format!("publisher-{}.key", bucket_id(bucket)))
 }
 
+/// Public key for `key_id` from trusted local publisher state: the active
+/// identity, or a staged rotation candidate that signed a committed pointer.
+/// The publisher uses this to verify a fetched pointer when no pin is set.
+pub fn publisher_public_key(
+    url: &str,
+    explicit_state: Option<&Path>,
+    key_id: &str,
+) -> Result<Option<String>> {
+    let url = settings::normalize_remote_url(url)?;
+    let bucket = bucket_name(&url)?;
+    let state_dir = publisher_state_dir(explicit_state)?;
+    let active = key_path(&state_dir, bucket);
+    for (index, path) in [active.clone(), rotation_path(&active, key_id)]
+        .into_iter()
+        .enumerate()
+    {
+        match read_key(&path) {
+            Ok(key) => {
+                let identity = identity_from_key(key, false);
+                if identity.key_id == key_id {
+                    return Ok(Some(identity.public_key));
+                }
+            }
+            Err(err) if crate::util::is_not_found(&err) => {}
+            Err(err) if index == 0 => {
+                return Err(err)
+                    .with_context(|| format!("reading publisher identity {}", path.display()));
+            }
+            // A damaged staged candidate is inert; the active key or another
+            // candidate may still match.
+            Err(_) => {}
+        }
+    }
+    Ok(None)
+}
+
 /// Staged candidate file for one rotation. The key ID is part of the name, so
 /// a concurrent rotation writes its own candidate instead of overwriting this
 /// one; `ed25519:<hex>` folds to a portable file-name suffix. A candidate left
@@ -362,12 +399,35 @@ fn rotation_path(path: &Path, key_id: &str) -> PathBuf {
     PathBuf::from(staged)
 }
 
+#[cfg(test)]
 fn resolve_identity(
     state_dir: &Path,
     bucket: &str,
     current_key_id: Option<&str>,
     expected_key_id: Option<&str>,
     rotate: bool,
+) -> Result<PublisherIdentity> {
+    resolve_identity_confirmed(
+        state_dir,
+        bucket,
+        current_key_id,
+        expected_key_id,
+        rotate,
+        false,
+    )
+}
+
+/// `confirmed_pointer` is true only for a pointer fetched from the remote
+/// endpoint (and already authenticated there). A locally staged pointer may
+/// select the next sequence but must never promote a candidate: no upload
+/// confirmed it.
+fn resolve_identity_confirmed(
+    state_dir: &Path,
+    bucket: &str,
+    current_key_id: Option<&str>,
+    expected_key_id: Option<&str>,
+    rotate: bool,
+    confirmed_pointer: bool,
 ) -> Result<PublisherIdentity> {
     crate::util::create_private_dir_all(state_dir)?;
     let path = key_path(state_dir, bucket);
@@ -397,7 +457,8 @@ fn resolve_identity(
             // promoted locally. The candidate is the only copy of the key that
             // signed that pointer, so an ordinary publish heals the split
             // state instead of demanding another rotation and reader re-pin.
-            if let Some(current) = current_key_id
+            if confirmed_pointer
+                && let Some(current) = current_key_id
                 && identity.key_id != current
                 && expected_key_id.is_none_or(|expected| expected == current)
                 && let Some(recovered) = recover_interrupted_rotation(&path, current)?
@@ -409,6 +470,17 @@ fn resolve_identity(
             Ok(identity)
         }
         Err(err) if crate::util::is_not_found(&err) => {
+            // The active key may be gone entirely while a committed pointer
+            // names a staged candidate (first rotation interrupted, or the
+            // state directory was restored without the active key).
+            if confirmed_pointer
+                && let Some(current) = current_key_id
+                && expected_key_id.is_none_or(|expected| expected == current)
+                && let Some(recovered) = recover_interrupted_rotation(&path, current)?
+            {
+                validate_identity_pin(&recovered, &path, current_key_id, expected_key_id)?;
+                return Ok(recovered);
+            }
             ensure!(
                 current_key_id.is_none() && expected_key_id.is_none(),
                 "publisher identity {} is missing, but {}; mount the publisher state directory \
@@ -535,20 +607,34 @@ fn write_key(path: &Path, key: &SigningKey, replace: bool) -> Result<bool> {
 }
 
 /// Heal an interrupted `--rotate-key`: the remote pointer names `key_id`, so
-/// the staged candidate with that id is promoted if it is still present.
-/// Returns `None` when there is no candidate (the key is genuinely lost), and
-/// never touches the active key in that case.
+/// the staged candidate with that id becomes the identity for this publish.
+/// The candidate is *not* promoted here; the caller authenticates the pointer
+/// with this key first, and `record_publish_state` promotes it after upload.
+/// Returns `None` when there is no candidate (the key is genuinely lost).
 fn recover_interrupted_rotation(active: &Path, key_id: &str) -> Result<Option<PublisherIdentity>> {
-    let rotation = PendingRotation {
-        staged: rotation_path(active, key_id),
+    let staged = rotation_path(active, key_id);
+    let text = match crate::util::read_private_text(&staged, MAX_PUBLISHER_KEY_BYTES) {
+        Ok(text) => text,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(err) => {
+            return Err(err).with_context(|| {
+                format!("inspecting staged publisher identity {}", staged.display())
+            });
+        }
+    };
+    let mut identity = identity_from_key(parse_key(&text)?, false);
+    ensure!(
+        identity.key_id == key_id,
+        "staged publisher identity {} is {}, but the remote index is signed by {key_id}",
+        staged.display(),
+        identity.key_id
+    );
+    identity.rotation = Some(PendingRotation {
+        staged,
         active: active.to_path_buf(),
         key_id: key_id.to_string(),
-    };
-    if crate::util::probe_file(&rotation.staged, "staged publisher identity")?.is_none() {
-        return Ok(None);
-    }
-    promote_rotation(&rotation)?;
-    Ok(Some(identity_from_key(read_key(active)?, false)))
+    });
+    Ok(Some(identity))
 }
 
 /// Promote a staged `--rotate-key` candidate after the remote pointer carries
@@ -658,6 +744,7 @@ impl PublisherState {
         Ok(Some(state))
     }
 
+    #[cfg(test)]
     fn record(
         state_dir: &Path,
         url: &str,
@@ -673,10 +760,22 @@ impl PublisherState {
             body_sha256: pointer.body_sha256.clone(),
             updated: now_secs(),
         };
+        Self::record_with(state_dir, url, state, |_| Ok(()))
+    }
+
+    /// Serialize checkpoint validation, the caller's promotion, and the state
+    /// write under one endpoint lock. A rejected checkpoint returns before the
+    /// promotion, so a split rotation keeps its staged candidate.
+    fn record_with(
+        state_dir: &Path,
+        url: &str,
+        state: Self,
+        apply: impl FnOnce(&Self) -> Result<()>,
+    ) -> Result<()> {
         let path = Self::path(state_dir, url)?;
-        // Serialize read-compare-write per endpoint. A publisher that staged
-        // sequence 8 and paused must never lower the checkpoint another
-        // writer advanced to 9, or the remote rollback guard regresses.
+        // A publisher that staged sequence 8 and paused must never lower the
+        // checkpoint another writer advanced to 9, or the remote rollback guard
+        // regresses.
         let _lock = crate::util::FileLock::acquire(&path.with_extension("json.lock"))?;
         if let Some(existing) = Self::load(state_dir, url)? {
             ensure!(
@@ -691,6 +790,7 @@ impl PublisherState {
                 existing.sequence
             );
         }
+        apply(&state)?;
         let bytes = serde_json::to_vec_pretty(&state)?;
         crate::util::write_atomic_private(&path, &bytes)
     }
@@ -700,14 +800,25 @@ impl PublisherState {
 /// `--rotate-key` candidate is promoted first, because the confirmed pointer
 /// is what makes it the active identity.
 pub fn record_publish_state(outcome: &PublishOutcome, pointer_etag: Option<String>) -> Result<()> {
-    if let Some(rotation) = &outcome.rotation {
-        promote_rotation(rotation)?;
-    }
-    PublisherState::record(
+    let state = PublisherState {
+        schema: 1,
+        endpoint: outcome.url.clone(),
+        key_id: outcome.index.pointer().key_id.clone(),
+        sequence: outcome.index.pointer().sequence,
+        pointer_etag,
+        body_sha256: outcome.index.pointer().body_sha256.clone(),
+        updated: now_secs(),
+    };
+    // The endpoint lock covers validation, promotion, and the checkpoint write:
+    // a rejected sequence must not have promoted (or consumed) the candidate.
+    PublisherState::record_with(
         &outcome.publisher_state,
         &outcome.url,
-        outcome.index.pointer(),
-        pointer_etag,
+        state,
+        |_| match &outcome.rotation {
+            Some(rotation) => promote_rotation(rotation),
+            None => Ok(()),
+        },
     )
 }
 
@@ -1242,19 +1353,86 @@ mod tests {
         let dir = tempfile::tempdir()?;
         let active_path = key_path(dir.path(), "bucket");
         let active = resolve_identity(dir.path(), "bucket", None, None, false)?;
+        let original = fs::read(&active_path)?;
         let staged = resolve_identity(dir.path(), "bucket", Some(&active.key_id), None, true)?;
 
         // The pointer was committed with the candidate key, but the process
         // stopped before promotion: the active key is still the old identity.
-        let recovered = resolve_identity(dir.path(), "bucket", Some(&staged.key_id), None, false)?;
+        let recovered = resolve_identity_confirmed(
+            dir.path(),
+            "bucket",
+            Some(&staged.key_id),
+            None,
+            false,
+            true,
+        )?;
         assert_eq!(recovered.key_id, staged.key_id);
         assert!(!recovered.created);
+        assert!(
+            recovered.rotation.is_some(),
+            "the recovered key is promoted only after the upload is confirmed"
+        );
+        assert_eq!(
+            fs::read(&active_path)?,
+            original,
+            "resolution alone does not promote"
+        );
+        promote_rotation(recovered.rotation.as_ref().expect("pending rotation"))?;
         assert_eq!(
             identity_from_key(read_key(&active_path)?, false).key_id,
             staged.key_id,
             "the candidate that signed the pointer becomes active"
         );
         assert!(!rotation_path(&active_path, &staged.key_id).exists());
+        Ok(())
+    }
+
+    #[test]
+    fn interrupted_first_rotation_without_an_active_key_is_recovered() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let active_path = key_path(dir.path(), "bucket");
+        let staged = resolve_identity(dir.path(), "bucket", None, None, true)?;
+        assert!(!active_path.exists());
+
+        let recovered = resolve_identity_confirmed(
+            dir.path(),
+            "bucket",
+            Some(&staged.key_id),
+            None,
+            false,
+            true,
+        )?;
+        assert_eq!(recovered.key_id, staged.key_id);
+        assert!(recovered.rotation.is_some());
+        assert!(!active_path.exists(), "promotion waits for the upload");
+        promote_rotation(recovered.rotation.as_ref().expect("pending rotation"))?;
+        assert!(active_path.is_file());
+        Ok(())
+    }
+
+    #[test]
+    fn persisted_identity_verifies_an_unpinned_pointer() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let identity = resolve_identity(dir.path(), "bucket", None, None, false)?;
+        assert_eq!(
+            publisher_public_key("s3://bucket/prefix", Some(dir.path()), &identity.key_id)?
+                .expect("the active identity"),
+            identity.public_key
+        );
+        let staged = resolve_identity(dir.path(), "bucket", Some(&identity.key_id), None, true)?;
+        assert_eq!(
+            publisher_public_key("s3://bucket/prefix", Some(dir.path()), &staged.key_id)?
+                .expect("a staged candidate"),
+            staged.public_key
+        );
+        assert!(
+            publisher_public_key(
+                "s3://bucket/prefix",
+                Some(dir.path()),
+                "ed25519:0000000000000000"
+            )?
+            .is_none()
+        );
         Ok(())
     }
 
@@ -1266,12 +1444,13 @@ mod tests {
         let original = fs::read(&active_path)?;
         let staged = resolve_identity(dir.path(), "bucket", Some(&active.key_id), None, true)?;
 
-        let err = resolve_identity(
+        let err = resolve_identity_confirmed(
             dir.path(),
             "bucket",
             Some(&staged.key_id),
             Some(&active.key_id),
             false,
+            true,
         )
         .err()
         .expect("the configured pin still names the old key");
@@ -1288,12 +1467,13 @@ mod tests {
         let active = resolve_identity(dir.path(), "bucket", None, None, false)?;
         let original = fs::read(&active_path)?;
 
-        let err = resolve_identity(
+        let err = resolve_identity_confirmed(
             dir.path(),
             "bucket",
             Some("ed25519:0000000000000000"),
             None,
             false,
+            true,
         )
         .err()
         .expect("a lost candidate cannot be recovered");
@@ -1320,10 +1500,17 @@ mod tests {
             &other.key,
             true,
         )?;
-        let err = resolve_identity(dir.path(), "bucket", Some(&staged.key_id), None, false)
-            .err()
-            .expect("a candidate with another key must not be promoted");
-        assert!(format!("{err:#}").contains("signed with"), "{err:#}");
+        let err = resolve_identity_confirmed(
+            dir.path(),
+            "bucket",
+            Some(&staged.key_id),
+            None,
+            false,
+            true,
+        )
+        .err()
+        .expect("a candidate with another key must not be promoted");
+        assert!(format!("{err:#}").contains("signed by"), "{err:#}");
         assert_eq!(fs::read(&active_path)?, original);
         Ok(())
     }
@@ -1388,6 +1575,12 @@ mod tests {
             rotation_pointer.pointer.key_id
         );
         assert_eq!(recovered.index.pointer().sequence, 3);
+        assert_ne!(
+            identity_from_key(read_key(&active_path)?, false).key_id,
+            rotation_pointer.pointer.key_id,
+            "the key is promoted only when the state checkpoint accepts it"
+        );
+        record_publish_state(&recovered, None)?;
         assert_eq!(
             identity_from_key(read_key(&active_path)?, false).key_id,
             rotation_pointer.pointer.key_id
@@ -1767,7 +1960,7 @@ mod tests {
     }
 
     #[test]
-    fn state_record_failure_keeps_the_confirmed_identity() -> Result<()> {
+    fn state_rejection_keeps_the_staged_candidate() -> Result<()> {
         let temp = tempfile::tempdir()?;
         let (store, lock_path) = store_fixture(temp.path())?;
         let out_dir = temp.path().join("out");
@@ -1802,8 +1995,8 @@ mod tests {
             true,
         );
 
-        // A checkpoint ahead of this publish makes the state write fail after
-        // the pointer was confirmed and the candidate promoted.
+        // A checkpoint ahead of this publish rejects the sequence before the
+        // promotion runs, so the staged candidate must survive untouched.
         let mut ahead = staged.index.pointer().clone();
         ahead.sequence += 1;
         ahead.body_sha256 = "cd".repeat(32);
@@ -1811,18 +2004,28 @@ mod tests {
 
         let err = record_publish_state(&staged, None).expect_err("state write must fail");
         assert!(format!("{err:#}").contains("older sequence"), "{err:#}");
-        assert!(active_path.is_file());
-        assert!(!rotation_path(&active_path, &candidate.key_id).exists());
+        assert!(
+            !active_path.exists(),
+            "a rejected checkpoint must not promote the candidate"
+        );
+        assert!(
+            rotation_path(&active_path, &candidate.key_id).is_file(),
+            "a rejected checkpoint must not consume the candidate"
+        );
+
+        // Retrying still fails without promoting.
+        let err = record_publish_state(&staged, None).expect_err("state write must still fail");
+        assert!(format!("{err:#}").contains("older sequence"), "{err:#}");
+        assert!(!active_path.exists());
+
+        // Clearing the obstruction lets the same finalize promote and record.
+        fs::remove_file(PublisherState::path(&publisher_state, &staged.url)?)?;
+        record_publish_state(&staged, None)?;
         assert_eq!(
             identity_from_key(read_key(&active_path)?, false).key_id,
             candidate.key_id
         );
-
-        // Retrying the same finalize cannot repromote or rewrite the identity.
-        let committed = fs::read(&active_path)?;
-        let err = record_publish_state(&staged, None).expect_err("state write must still fail");
-        assert!(format!("{err:#}").contains("older sequence"), "{err:#}");
-        assert_eq!(fs::read(&active_path)?, committed);
+        assert!(!rotation_path(&active_path, &candidate.key_id).exists());
         Ok(())
     }
 }

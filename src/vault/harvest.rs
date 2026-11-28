@@ -512,6 +512,12 @@ fn plan_unit(
     build_root: &Path,
     known_version: Option<&str>,
 ) -> Result<Option<UnitPlan>> {
+    // An artifact scan that hit its budget cannot prove which files belong to
+    // this unit. Signing a partial group would poison the manifest, so skip the
+    // unit and let the caller report it as incomplete.
+    if arts.truncated {
+        return Ok(None);
+    }
     let unit_dir = &unit.fingerprint_dir;
     let profile_dir = build_root.join(&unit.profile);
     let memo = unit.memo_file.clone();
@@ -1031,7 +1037,7 @@ fn is_volatile(name: &str) -> bool {
 /// dir or a shared build dir can still be written by another process between
 /// the check and the copy. The job marker decides which proof applies.
 fn authorize_harvest(build_root: &Path, trust: HarvestTrust<'_>) -> Result<()> {
-    let work_root = crate::job::work_root(build_root);
+    let work_root = crate::job::work_root_for(build_root);
     authorize_harvest_at(build_root, trust, &work_root)
 }
 

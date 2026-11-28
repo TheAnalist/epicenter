@@ -54,7 +54,8 @@ fn replay_state_isolates_endpoints_and_publisher_keys() -> Result<()> {
         (&other_endpoint, &key, 2),
         (&rotated_remote, &rotated_key, 1),
     ] {
-        let body = body_for(key, now, sequence, RemoteTier::Libraries, Vec::new());
+        let mut body = body_for(key, now, sequence, RemoteTier::Libraries, Vec::new());
+        body.endpoints = vec![policy.url.clone().expect("policy endpoint")];
         let index = make_index(body, key, now)?;
         state::record_state_at(dir.path(), policy, &index, now)?;
     }

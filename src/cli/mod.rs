@@ -64,7 +64,7 @@ pub(super) fn run() -> Result<()> {
             args.trusted,
         ),
         Command::Restore(args) => {
-            let remote = configured_remote(&settings, args.no_remote);
+            let remote = configured_remote(&settings);
             cmd_restore(
                 link,
                 args.into.as_deref(),
@@ -118,7 +118,7 @@ fn cmd_store(command: StoreCommand, settings: &settings::Settings) -> Result<()>
             args.trusted,
         ),
         StoreCommand::Restore(args) => {
-            let remote = configured_remote(settings, args.no_remote);
+            let remote = configured_remote(settings);
             cmd_restore(
                 link,
                 args.into.as_deref(),
@@ -146,13 +146,9 @@ pub(super) fn label(text: &str) -> String {
     util::dim(&format!("{text:<13}"))
 }
 
-pub(super) fn configured_remote(
-    settings: &settings::Settings,
-    no_remote: bool,
-) -> Option<settings::RemotePolicy> {
-    if no_remote {
-        return None;
-    }
+/// The configured remote policy. `--no-remote` only disables fetching; the
+/// pinned publisher key still governs which vault units may be seeded.
+pub(super) fn configured_remote(settings: &settings::Settings) -> Option<settings::RemotePolicy> {
     match settings.remote() {
         Ok(policy) => Some(policy),
         Err(err) => {

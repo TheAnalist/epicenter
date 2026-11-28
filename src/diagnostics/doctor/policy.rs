@@ -144,7 +144,15 @@ pub fn profile(settings: &Settings) -> Result<ProfileSummary> {
     let (cargo_home, cargo_home_source) = settings.cargo_home()?;
     let remote = settings.remote()?;
     let (active_linker, _) = active_linker();
-    let wrapper = crate::config::cargo_configured_in("build", "rustc-wrapper")?;
+    // Environment overrides win in Cargo; an empty RUSTC_WRAPPER disables a
+    // configured wrapper, and the incremental warning must follow that.
+    let wrapper = match std::env::var_os("RUSTC_WRAPPER") {
+        Some(value) => {
+            let value = value.to_string_lossy().trim().to_string();
+            (!value.is_empty()).then_some(value)
+        }
+        None => crate::config::cargo_configured_in("build", "rustc-wrapper")?,
+    };
     let build_root = crate::config::cache_root().ok();
     let store = match settings.store()? {
         Some((path, _)) => path,
@@ -669,7 +677,7 @@ pub fn policy_checks(settings: &Settings) -> Result<(Vec<Check>, ProfileSummary)
         },
     ));
     if let Some(wrapper) = &profile.wrapper {
-        if profile.dev.incremental == "true" {
+        if incremental_enabled(&profile.dev.incremental) {
             checks.push(check(
                 SEC_POLICY,
                 Level::Warn,
@@ -851,7 +859,11 @@ fn effective_jobs(cores: usize, cap: usize) -> (usize, String) {
 }
 
 fn parse_jobs(raw: &str, cores: usize) -> Option<usize> {
-    let value: i64 = raw.trim().parse().ok()?;
+    let raw = raw.trim();
+    if raw.eq_ignore_ascii_case("default") {
+        return Some(cores.max(1));
+    }
+    let value: i64 = raw.parse().ok()?;
     Some(if value > 0 {
         value as usize
     } else if value < 0 {
@@ -899,9 +911,17 @@ fn active_linker() -> (String, Option<String>) {
         return ("unknown".to_string(), None);
     };
     let key = format!("target.{host}");
-    let raw = crate::config::cargo_configured_in(&key, "rustflags")
-        .ok()
-        .flatten();
+    // Cargo applies CARGO_ENCODED_RUSTFLAGS first, then RUSTFLAGS, then the
+    // target table. An empty override is still an override (no flags).
+    let raw = if let Some(encoded) = std::env::var_os("CARGO_ENCODED_RUSTFLAGS") {
+        Some(encoded.to_string_lossy().replace('\x1f', " "))
+    } else if let Some(flags) = std::env::var_os("RUSTFLAGS") {
+        Some(flags.to_string_lossy().into_owned())
+    } else {
+        crate::config::cargo_configured_in(&key, "rustflags")
+            .ok()
+            .flatten()
+    };
     let active = match raw.as_deref() {
         Some(value) if linker_flags_target_wild(value) => "wild",
         Some(value)
@@ -925,16 +945,31 @@ fn active_linker() -> (String, Option<String>) {
 pub(super) fn linker_flags_target_wild(raw: &str) -> bool {
     raw.split(|c: char| c.is_whitespace() || matches!(c, '[' | ']' | '"' | '\'' | ','))
         .any(|flag| {
-            if let Some(path) = flag.strip_prefix("--ld-path=") {
+            // `-C link-arg=<flag>` wraps either form; unwrap once, then match.
+            let flag = flag.strip_prefix("-C").unwrap_or(flag);
+            let arg = flag.strip_prefix("link-arg=").unwrap_or(flag);
+            if let Some(path) = arg.strip_prefix("--ld-path=") {
                 let name = path.rsplit(['/', '\\']).next().unwrap_or(path);
                 let name = name.to_ascii_lowercase();
                 return name == "wild" || name == "wild.exe";
             }
-            let flag = flag.strip_prefix("-C").unwrap_or(flag);
-            let arg = flag.strip_prefix("link-arg=").unwrap_or(flag);
             arg.strip_prefix("-fuse-ld=")
                 .is_some_and(|value| value.eq_ignore_ascii_case("wild"))
         })
+}
+
+/// Cargo's effective incremental setting for the dev profile. CARGO_INCREMENTAL
+/// overrides the manifest: `0` disables the warning, a non-empty non-zero value
+/// enables it.
+fn incremental_enabled(manifest: &str) -> bool {
+    match std::env::var_os("CARGO_INCREMENTAL") {
+        Some(value) => {
+            let value = value.to_string_lossy();
+            let value = value.trim();
+            !value.is_empty() && value != "0"
+        }
+        None => manifest == "true",
+    }
 }
 
 pub(crate) fn workspace_root() -> Option<PathBuf> {
@@ -996,4 +1031,31 @@ fn nightly_available() -> bool {
         .and_then(|mut command| command.args(["+nightly", "--version"]).output().ok())
         .map(|output| output.status.success())
         .unwrap_or(false)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn jobs_accepts_default_and_relative_values() {
+        assert_eq!(parse_jobs("default", 4), Some(4));
+        assert_eq!(parse_jobs("2", 4), Some(2));
+        assert_eq!(parse_jobs("-1", 4), Some(3));
+        assert_eq!(parse_jobs("0", 4), Some(1));
+        assert_eq!(parse_jobs("nonsense", 4), None);
+    }
+
+    #[test]
+    fn wild_detection_unwraps_the_link_arg_form() {
+        assert!(linker_flags_target_wild("--ld-path=/opt/wild"));
+        assert!(linker_flags_target_wild(
+            r#"["-C", "link-arg=--ld-path=/opt/wild"]"#
+        ));
+        assert!(linker_flags_target_wild(
+            r#"["-C", "link-arg=-fuse-ld=wild"]"#
+        ));
+        assert!(linker_flags_target_wild("-fuse-ld=wild"));
+        assert!(!linker_flags_target_wild("--ld-path=/opt/mold"));
+    }
 }

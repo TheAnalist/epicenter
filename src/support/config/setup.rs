@@ -7,7 +7,7 @@ use toml_edit::{DocumentMut, Item, Table, value};
 use super::cargo::{
     CargoEdit, cargo_build_dir_in, cargo_config_path_in, key_matches, managed_targets,
     read_build_key, remove_build_key, remove_target_rustflags, set_build_key, set_incremental,
-    set_target_rustflags, validate_config_value,
+    set_target_rustflags, table_header, validate_config_value,
 };
 use super::revert::backup_file;
 use crate::paths::{self, DEFAULT_BUILD_DIR};
@@ -536,7 +536,7 @@ fn set_top_key(text: &mut String, key: &str, wanted: &str) -> bool {
     let mut found = None;
     for (index, line) in lines.iter().enumerate() {
         let trimmed = line.trim();
-        if trimmed.starts_with('[') {
+        if table_header(trimmed).is_some() {
             first_table = index;
             break;
         }
@@ -569,7 +569,7 @@ fn remove_top_key(text: &mut String, key: &str) -> bool {
     let mut found = None;
     for (index, line) in lines.iter().enumerate() {
         let trimmed = line.trim();
-        if trimmed.starts_with('[') {
+        if table_header(trimmed).is_some() {
             break;
         }
         if let Some((candidate, _)) = trimmed.split_once('=') {

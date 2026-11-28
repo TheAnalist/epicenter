@@ -128,14 +128,15 @@ pub fn import_units(
         .collect();
     let mut report = ImportReport::default();
     let mut renamed: Vec<PathBuf> = Vec::new();
+    let mut backups: Vec<(PathBuf, PathBuf)> = Vec::new();
     let mut provenance_changed = false;
 
     let result = (|| -> Result<()> {
         for unit in units {
             let entry = import_entry(unit, origin)?;
 
-            if let Some(&slot) = index.get(&unit_identity(&unit.name)) {
-                if same_import_unit(&manifest.units[slot], &entry) {
+            let replace_slot = match index.get(&unit_identity(&unit.name)) {
+                Some(&slot) if same_import_unit(&manifest.units[slot], &entry) => {
                     // Identical bytes signed by the current publisher: refresh
                     // a stale remote origin without rewriting any file. A
                     // locally harvested entry (origin `None`) keeps the
@@ -146,15 +147,29 @@ pub fn import_units(
                         provenance_changed = true;
                     }
                     report.skipped += 1;
-                } else {
+                    continue;
+                }
+                // A verified index from the current publisher replaces a unit
+                // that was imported under a revoked key, even when its bytes
+                // differ. Local harvests (no origin) are never replaced.
+                Some(&slot)
+                    if matches!(
+                        (&manifest.units[slot].origin, origin),
+                        (Some(old), Some(new)) if old.key_id != new.key_id
+                    ) =>
+                {
+                    Some(slot)
+                }
+                Some(_) => {
                     eprintln!(
                         "import: keeping local unit {} (remote copy differs)",
                         unit.name
                     );
                     report.skipped += 1;
+                    continue;
                 }
-                continue;
-            }
+                None => None,
+            };
             if entry.files.iter().any(|file| {
                 owners
                     .get(&import_dest_key(&entry.profile, &file.dest))
@@ -176,6 +191,14 @@ pub fn import_units(
             ));
             util::create_private_dir_all(&stage)?;
             let final_dir = units_root.join(&unit.name);
+            let backup = replace_slot.map(|_| {
+                units_root.join(format!(
+                    ".{}.import.old-{}-{}",
+                    unit.name,
+                    std::process::id(),
+                    util::temp_nonce()
+                ))
+            });
             let installed = (|| -> Result<()> {
                 for file in &unit.files {
                     let rel = util::validate_rel(&file.path, "import file path")?;
@@ -213,7 +236,17 @@ pub fn import_units(
                 }
 
                 match metadata_nofollow(&final_dir) {
-                    Ok(meta) if meta.is_dir() => util::remove_tree(store_root, &final_dir)?,
+                    Ok(meta) if meta.is_dir() => match &backup {
+                        // Keep the revoked copy until the manifest commits so a
+                        // failed replacement can be rolled back.
+                        Some(backup) => {
+                            fs::rename(&final_dir, backup).with_context(|| {
+                                format!("retiring {} for replacement", final_dir.display())
+                            })?;
+                            backups.push((final_dir.clone(), backup.clone()));
+                        }
+                        None => util::remove_tree(store_root, &final_dir)?,
+                    },
                     Ok(_) => anyhow::bail!(
                         "import target {} is not a real directory",
                         final_dir.display()
@@ -234,6 +267,7 @@ pub fn import_units(
             }
             renamed.push(final_dir);
 
+            owners.retain(|_, owner| owner != &entry.name);
             for file in &entry.files {
                 owners.insert(
                     import_dest_key(&entry.profile, &file.dest),
@@ -245,8 +279,13 @@ pub fn import_units(
                 .bytes
                 .saturating_add(entry.files.iter().map(|file| file.size).sum::<u64>());
             report.stored += 1;
-            index.insert(unit_identity(&entry.name), manifest.units.len());
-            manifest.units.push(entry);
+            match replace_slot {
+                Some(slot) => manifest.units[slot] = entry,
+                None => {
+                    index.insert(unit_identity(&entry.name), manifest.units.len());
+                    manifest.units.push(entry);
+                }
+            }
         }
 
         if report.stored > 0 || provenance_changed {
@@ -263,12 +302,18 @@ pub fn import_units(
         for dir in renamed.iter().rev() {
             let _ = util::remove_tree(store_root, dir);
         }
+        for (final_dir, backup) in backups.iter().rev() {
+            let _ = fs::rename(backup, final_dir);
+        }
         if !had_manifest {
             // Keep the generation lock through cleanup: a concurrent import
             // must not save a manifest this failed import then deletes.
             let _ = util::remove_tree(store_root, &generation_root);
         }
         return Err(err);
+    }
+    for (_, backup) in &backups {
+        let _ = util::remove_tree(store_root, backup);
     }
     if !had_manifest && report.stored == 0 {
         let _ = util::remove_tree(store_root, &generation_root);
@@ -721,6 +766,89 @@ mod tests {
             manifest.units[0].origin, None,
             "a locally harvested unit keeps its stronger provenance"
         );
+        Ok(())
+    }
+
+    #[test]
+    fn current_publisher_replaces_a_revoked_unit() -> Result<()> {
+        let store = tempfile::tempdir()?;
+        let source = tempfile::tempdir()?;
+        let old = origin("ed25519:0123456789abcdef");
+        let new = origin("ed25519:fedcba9876543210");
+        let first = raw_unit(
+            "demo-0000000000000001",
+            "lib-demo",
+            "deps/libdemo",
+            b"old",
+            source.path(),
+        )?;
+        import_units(store.path(), "generation", "test", &[first], Some(&old))?;
+
+        let replacement = raw_unit(
+            "demo-0000000000000001",
+            "lib-demo",
+            "deps/libdemo",
+            b"new",
+            source.path(),
+        )?;
+        let report = import_units(
+            store.path(),
+            "generation",
+            "test",
+            &[replacement],
+            Some(&new),
+        )?;
+        assert_eq!(report.stored, 1, "the revoked unit is replaced");
+        let manifest = load_manifest(store.path(), "generation")?.expect("manifest");
+        assert_eq!(manifest.units.len(), 1);
+        assert_eq!(manifest.units[0].origin.as_ref(), Some(&new));
+        let stored = units_dir(store.path(), "generation")
+            .join(&manifest.units[0].name)
+            .join(&manifest.units[0].files[0].path);
+        assert_eq!(fs::read(&stored)?, b"new");
+        let leftovers: Vec<_> = fs::read_dir(units_dir(store.path(), "generation"))?
+            .flatten()
+            .map(|entry| entry.file_name().to_string_lossy().into_owned())
+            .filter(|name| name.contains(".import.old-"))
+            .collect();
+        assert!(leftovers.is_empty(), "backup left behind: {leftovers:?}");
+        Ok(())
+    }
+
+    #[test]
+    fn local_unit_is_not_replaced_by_a_remote_copy() -> Result<()> {
+        let store = tempfile::tempdir()?;
+        let source = tempfile::tempdir()?;
+        let local = raw_unit(
+            "demo-0000000000000001",
+            "lib-demo",
+            "deps/libdemo",
+            b"local",
+            source.path(),
+        )?;
+        import_units(store.path(), "generation", "test", &[local], None)?;
+
+        let remote = raw_unit(
+            "demo-0000000000000001",
+            "lib-demo",
+            "deps/libdemo",
+            b"remote",
+            source.path(),
+        )?;
+        let report = import_units(
+            store.path(),
+            "generation",
+            "test",
+            &[remote],
+            Some(&origin("ed25519:0123456789abcdef")),
+        )?;
+        assert_eq!(report.stored, 0);
+        let manifest = load_manifest(store.path(), "generation")?.expect("manifest");
+        assert_eq!(manifest.units[0].origin, None, "local provenance is kept");
+        let stored = units_dir(store.path(), "generation")
+            .join(&manifest.units[0].name)
+            .join(&manifest.units[0].files[0].path);
+        assert_eq!(fs::read(&stored)?, b"local");
         Ok(())
     }
 

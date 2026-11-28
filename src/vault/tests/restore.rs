@@ -628,9 +628,10 @@ fn restore_refuses_units_imported_under_a_revoked_key() -> Result<()> {
         "the pinned key still seeds every unit"
     );
 
-    let revoked = tempfile::tempdir()?;
+    // Reuse the view that the pinned key just populated: the revoked unit's
+    // files must be removed, not merely skipped.
     let report = restore_with(
-        revoked.path(),
+        pinned.path(),
         store.path(),
         None,
         None,
@@ -641,12 +642,12 @@ fn restore_refuses_units_imported_under_a_revoked_key() -> Result<()> {
         LinkPolicy::Copy,
         Some("ed25519:ffffffffffffffff"),
     )?;
-    assert_eq!(report.units_linked, total - 1);
+    assert_eq!(report.units_linked, 0);
     assert_eq!(report.units_revoked, 1);
     for file in &revoked_unit.files {
         assert!(
-            !revoked.path().join("debug").join(&file.dest).exists(),
-            "revoked bytes are never seeded: {}",
+            !pinned.path().join("debug").join(&file.dest).exists(),
+            "revoked bytes are never left in a reused view: {}",
             file.dest
         );
     }

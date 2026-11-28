@@ -773,45 +773,54 @@ fn copy_file_hashed_mode(src: &Path, dst: &Path, require_owner: bool) -> Result<
         .open(dst)
         .with_context(|| format!("creating {}", dst.display()))?;
 
-    if !output.metadata()?.is_file() {
-        anyhow::bail!("{} changed type while opening", dst.display());
-    }
+    let result = (|| -> Result<(u64, String)> {
+        if !output.metadata()?.is_file() {
+            anyhow::bail!("{} changed type while opening", dst.display());
+        }
 
-    // Copy-on-write clone when the filesystem supports it. The clone is a
-    // new inode (no shared mutable state) and costs no duplicate blocks.
-    if try_reflink(&input, &output).is_ok() {
-        let size = output.metadata()?.len();
-        if let Err(err) = check_copied_size(size) {
+        // Copy-on-write clone when the filesystem supports it. The clone is a
+        // new inode (no shared mutable state) and costs no duplicate blocks.
+        if try_reflink(&input, &output).is_ok() {
+            let size = output.metadata()?.len();
+            if let Err(err) = check_copied_size(size) {
+                return Err(err).with_context(|| format!("copying {}", src.display()));
+            }
+            let hash =
+                sha256_file(dst).with_context(|| format!("hashing cloned {}", dst.display()))?;
+            return Ok((size, hash));
+        }
+
+        let mut hasher = Sha256::new();
+        // Small enough to keep the 3,000+ tiny fingerprint files cheap; the
+        // harvest/restore pools parallelize across unit groups, so large rlibs
+        // still keep the disk busy.
+        let mut buf = [0u8; 64 * 1024];
+        let mut size = 0u64;
+        loop {
+            let n = input.read(&mut buf)?;
+            if n == 0 {
+                break;
+            }
+            size = size.checked_add(n as u64).context("copied size overflow")?;
+            if let Err(err) = check_copied_size(size) {
+                return Err(err).with_context(|| format!("copying {}", src.display()));
+            }
+            hasher.update(&buf[..n]);
+            output.write_all(&buf[..n])?;
+        }
+        output.flush()?;
+        Ok((size, format!("{:x}", hasher.finalize())))
+    })();
+    // The destination is created before any byte is copied; every later
+    // failure (reflink, stream, hash) must not leave a partial backup behind.
+    match result {
+        Ok(copied) => Ok(copied),
+        Err(err) => {
             drop(output);
             let _ = fs::remove_file(dst);
-            return Err(err).with_context(|| format!("copying {}", src.display()));
+            Err(err)
         }
-        let hash = sha256_file(dst).with_context(|| format!("hashing cloned {}", dst.display()))?;
-        return Ok((size, hash));
     }
-
-    let mut hasher = Sha256::new();
-    // Small enough to keep the 3,000+ tiny fingerprint files cheap; the
-    // harvest/restore pools parallelize across unit groups, so large rlibs
-    // still keep the disk busy.
-    let mut buf = [0u8; 64 * 1024];
-    let mut size = 0u64;
-    loop {
-        let n = input.read(&mut buf)?;
-        if n == 0 {
-            break;
-        }
-        size = size.checked_add(n as u64).context("copied size overflow")?;
-        if let Err(err) = check_copied_size(size) {
-            drop(output);
-            let _ = fs::remove_file(dst);
-            return Err(err).with_context(|| format!("copying {}", src.display()));
-        }
-        hasher.update(&buf[..n]);
-        output.write_all(&buf[..n])?;
-    }
-    output.flush()?;
-    Ok((size, format!("{:x}", hasher.finalize())))
 }
 
 /// Files below this size are stored raw; gzip headers would erase the win.
@@ -1178,6 +1187,34 @@ pub(crate) fn windows_file_identity(path: &Path) -> Option<(u32, u64, u32, u64)>
         info.nNumberOfLinks,
         file.metadata().ok()?.len(),
     ))
+}
+
+/// Stable identity of the file behind an open descriptor. `file_identity`
+/// asks the path, which is the wrong question after a lock/rename race.
+pub(crate) fn handle_file_identity(file: &File) -> Option<(u64, u64)> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        file.metadata().ok().map(|meta| (meta.dev(), meta.ino()))
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::io::AsRawHandle;
+        use windows_sys::Win32::Storage::FileSystem::{
+            BY_HANDLE_FILE_INFORMATION, GetFileInformationByHandle,
+        };
+        let mut info: BY_HANDLE_FILE_INFORMATION = unsafe { std::mem::zeroed() };
+        if unsafe { GetFileInformationByHandle(file.as_raw_handle(), &mut info) } == 0 {
+            return None;
+        }
+        let index = (u64::from(info.nFileIndexHigh) << 32) | u64::from(info.nFileIndexLow);
+        Some((u64::from(info.dwVolumeSerialNumber), index))
+    }
+    #[cfg(not(any(unix, windows)))]
+    {
+        let _ = file;
+        None
+    }
 }
 
 /// Stable per-filesystem identity for hard-link dedupe.

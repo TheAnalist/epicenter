@@ -565,12 +565,16 @@ pub fn restore_with(
     // Select units once. `already` is a pure read of the view, so it is safe
     // to decide before any worker starts.
     let mut jobs: Vec<(usize, &UnitEntry)> = Vec::new();
+    // Revoked entries are never seeded. A reused view may still hold their
+    // files, so remove the exact recorded bytes below (after selection).
+    let mut revoked: Vec<&UnitEntry> = Vec::new();
     for (at, entry) in manifest.units.iter().enumerate() {
         if let Some(pin) = pinned_key_id
             && let Some(origin) = &entry.origin
             && origin.key_id != pin
         {
             report.units_revoked += 1;
+            revoked.push(entry);
             continue;
         }
         if let Some(query) = unit_filter {
@@ -606,6 +610,22 @@ pub fn restore_with(
             continue;
         }
         jobs.push((at, entry));
+    }
+
+    if !dry_run && !revoked.is_empty() {
+        // Do not delete a destination a selected (re-trusted) unit supplies.
+        let selected: std::collections::HashSet<String> = jobs
+            .iter()
+            .flat_map(|(_, entry)| entry.files.iter().map(|file| dest_key(entry, file)))
+            .collect();
+        for entry in revoked {
+            for file in &entry.files {
+                if selected.contains(&dest_key(entry, file)) {
+                    continue;
+                }
+                remove_revoked_artifact(view_root, entry, file, &mut report);
+            }
+        }
     }
 
     let workers = crate::settings::copy_workers();
@@ -673,6 +693,33 @@ pub fn restore_with(
         }
     }
     Ok(report)
+}
+
+/// Remove a revoked unit's file from a reused view when it is still exactly
+/// the bytes the manifest recorded. A local rebuild may have replaced it; those
+/// bytes stay. Failures are reported but do not abort the restore.
+fn remove_revoked_artifact(
+    view_root: &Path,
+    entry: &UnitEntry,
+    file: &FileEntry,
+    report: &mut RestoreReport,
+) {
+    let dst = view_root.join(&entry.profile).join(&file.dest);
+    let Ok(meta) = util::metadata_nofollow(&dst) else {
+        return;
+    };
+    if !meta.is_file() || meta.len() != file.size {
+        return;
+    }
+    if util::sha256_file(&dst).is_ok_and(|found| found == file.sha256)
+        && let Err(err) = util::remove_file(view_root, &dst)
+    {
+        report.errors += 1;
+        eprintln!(
+            "restore: removing revoked artifact {}: {err:#}",
+            dst.display()
+        );
+    }
 }
 
 /// Windows view paths compare case-insensitively, so two units must reserve
@@ -752,7 +799,10 @@ fn source_matches(
     match &file.object {
         Some(object) => {
             let src = generation_root.join(object);
-            crate::util::decompress_file_hashed(&src, true, file.size)
+            // The installer verifies the decoded bytes and does not require
+            // local ownership (a read-only foreign store is signature-verified
+            // instead), so the provider probe must not require it either.
+            crate::util::decompress_file_hashed(&src, false, file.size)
                 .is_ok_and(|(size, hash)| size == file.size && hash == file.sha256)
         }
         None => {

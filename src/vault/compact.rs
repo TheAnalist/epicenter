@@ -319,9 +319,12 @@ fn link_replace(canonical: &Path, duplicate: &Path) -> Result<()> {
     let parent = duplicate
         .parent()
         .with_context(|| format!("{} has no parent", duplicate.display()))?;
+    // Create the temporary link first: if it fails, the duplicate keeps its
+    // read-only attribute and is untouched.
+    let temp = util::link_temp(canonical, parent, "compact")?;
     // Windows MoveFileEx cannot replace a read-only destination. Store files
-    // are read-only, so clear that attribute first; the replacement inode is
-    // the canonical (still read-only) file.
+    // are read-only, so clear that attribute once the link exists; the
+    // replacement inode is the canonical (still read-only) file.
     #[cfg(windows)]
     let was_readonly = {
         let meta = fs::metadata(duplicate)
@@ -335,7 +338,6 @@ fn link_replace(canonical: &Path, duplicate: &Path) -> Result<()> {
         }
         readonly
     };
-    let temp = util::link_temp(canonical, parent, "compact")?;
     match util::replace_file(&temp, duplicate) {
         Ok(()) => Ok(()),
         Err(err) => {
