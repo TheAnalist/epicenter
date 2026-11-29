@@ -1481,6 +1481,48 @@ mod tests {
     }
 
     #[test]
+    fn legacy_rotation_candidate_is_copied_without_promoting() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let url = "s3://bucket/prefix";
+        let active = new_identity()?;
+        let active_path = key_path(dir.path(), url);
+        write_key(&active_path, &active.key, true)?;
+        let active_bytes = fs::read(&active_path)?;
+        let candidate = new_identity()?;
+        let legacy_candidate = rotation_path(&legacy_key_path(dir.path(), url)?, &candidate.key_id);
+        write_key(&legacy_candidate, &candidate.key, true)?;
+
+        // A committed pointer already names the candidate staged under the
+        // pre-scope bucket name: heal the split state without promoting it.
+        let identity = resolve_identity_confirmed(
+            dir.path(),
+            url,
+            Some(&candidate.key_id),
+            None,
+            false,
+            true,
+        )?;
+        assert_eq!(identity.key_id, candidate.key_id);
+        let scoped = rotation_path(&active_path, &candidate.key_id);
+        assert!(
+            scoped.is_file(),
+            "the candidate is copied into endpoint scope"
+        );
+        assert_eq!(fs::read(&scoped)?, fs::read(&legacy_candidate)?);
+        assert!(
+            legacy_candidate.is_file(),
+            "the legacy source stays available for other prefixes"
+        );
+        assert_eq!(
+            fs::read(&active_path)?,
+            active_bytes,
+            "the active identity is untouched"
+        );
+        assert!(identity.rotation.is_some(), "promotion stays deferred");
+        Ok(())
+    }
+
+    #[test]
     fn concurrent_rotations_keep_their_own_candidates() -> Result<()> {
         let dir = tempfile::tempdir()?;
         let active_path = key_path(dir.path(), "s3://bucket/prefix");
