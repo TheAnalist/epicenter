@@ -1,12 +1,18 @@
 //! Per-endpoint replay/rollback state and `doctor` status.
 //!
-//! The highest accepted sequence is persisted outside the remote cache, next
-//! to the vault keys. A valid signature is not enough: an older signed index
-//! is a rollback, and two different bodies at the same sequence are
-//! equivocation. Expiry is checked with the pointer signature.
+//! The accepted-sequence watermark is persisted outside the remote cache, next
+//! to the vault keys. Its identity is the endpoint plus the full SHA-256 of the
+//! actual publisher public key, never the 16-hex display id: two keys can never
+//! share a watermark, so rotation cannot inherit a stale sequence.
+//!
+//! A valid signature is not enough: an older signed index is a rollback, and
+//! two different bodies at the same sequence are equivocation. The sequence
+//! floor (`min_sequence`) is enforced by the reader after the signature check,
+//! before any body is imported or the accepted pointer is cached.
 
 use anyhow::{Context, Result, bail, ensure};
 use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
 use std::path::{Path, PathBuf};
 
 use super::{
@@ -51,67 +57,118 @@ impl IndexStatus {
     }
 }
 
-/// Stable per-endpoint directory name shared by the replay state and cache.
+/// Replay-state identity: the endpoint and the full SHA-256 of the actual
+/// public key. The 16-hex display id is never used, so a rotation starts from a
+/// fresh watermark instead of inheriting the previous key's sequence.
+pub(crate) fn state_id(url: &str, public_key: &str) -> Result<String> {
+    let key = crate::vault::hex_decode(public_key, "publisher public key")?;
+    let mut hasher = Sha256::new();
+    hasher.update(url.as_bytes());
+    hasher.update([0u8]);
+    hasher.update(&key);
+    Ok(sha256_hex(hasher.finalize().as_slice()))
+}
+
+/// Stable directory name for the per-endpoint cache and, for a full-key pin,
+/// the replay state. A fingerprint pin does not reveal the display id (or the
+/// full key) before the fetch, so the cache uses an opaque digest of the
+/// configured pins; the reader keys the replay state by the full key once the
+/// pointer has been verified.
 pub(crate) fn endpoint_id(remote: &RemotePolicy) -> Result<String> {
     let url = remote.url.as_deref().context("remote has no endpoint")?;
+    if let Some(key) = remote.publisher_key.as_deref() {
+        return state_id(url, key);
+    }
+    let mut pins: Vec<&str> = remote
+        .publisher_key_fingerprints
+        .iter()
+        .map(String::as_str)
+        .collect();
+    if let Some(single) = remote.publisher_key_fingerprint.as_deref() {
+        pins.push(single);
+    }
+    pins.sort_unstable();
+    pins.dedup();
+    if !pins.is_empty() {
+        return Ok(sha256_hex(
+            format!("{url}\0fingerprint\0{}", pins.join("\0")).as_bytes(),
+        ));
+    }
+    // Legacy key-id-only policies (for example `RemotePolicy::pin_only`).
     let key_id = remote
         .key_id
         .as_deref()
-        .context("remote has no publisher key")?;
+        .context("remote has no publisher pin")?;
     Ok(sha256_hex(format!("{url}\0{key_id}").as_bytes()))
 }
 
-/// `state_dir()/remote/<endpoint+key hash>.json`.
+/// `state_dir()/remote/<endpoint+full-key hash>.json`.
 pub fn state_path(remote: &RemotePolicy) -> Result<PathBuf> {
-    state_file(&crate::paths::state_dir()?, remote)
+    let (url, key) = policy_identity(remote)?;
+    state_file_at(&crate::paths::state_dir()?, url, key)
 }
 
-fn state_file(root: &Path, remote: &RemotePolicy) -> Result<PathBuf> {
+fn policy_identity(remote: &RemotePolicy) -> Result<(&str, &str)> {
+    let url = remote.url.as_deref().context("remote has no endpoint")?;
+    let key = remote
+        .publisher_key
+        .as_deref()
+        .context("remote has no publisher key")?;
+    Ok((url, key))
+}
+
+fn state_file_at(root: &Path, url: &str, public_key: &str) -> Result<PathBuf> {
     Ok(root
         .join(super::STATE_DIR)
-        .join(format!("{}.json", endpoint_id(remote)?)))
+        .join(format!("{}.json", state_id(url, public_key)?)))
 }
 
 /// Reject a rollback or same-sequence equivocation before downloading a body.
 pub(crate) fn check_pointer_at(
     root: &Path,
-    remote: &RemotePolicy,
+    url: &str,
+    public_key: &str,
     pointer: &IndexPointer,
 ) -> Result<()> {
-    let existing = load_state_at(root, remote)?;
+    let existing = load_state_at(root, url, public_key)?;
     check_replay(existing.as_ref(), pointer)
 }
 
-/// Load and validate the last accepted state, if one exists.
+/// Load and validate the last accepted state for the configured full-key pin.
 pub fn load_state(remote: &RemotePolicy) -> Result<Option<RemoteState>> {
-    load_state_at(&crate::paths::state_dir()?, remote)
+    let (url, key) = policy_identity(remote)?;
+    load_state_at(&crate::paths::state_dir()?, url, key)
 }
 
-pub(crate) fn load_state_at(root: &Path, remote: &RemotePolicy) -> Result<Option<RemoteState>> {
-    let path = state_file(root, remote)?;
+pub(crate) fn load_state_at(
+    root: &Path,
+    url: &str,
+    public_key: &str,
+) -> Result<Option<RemoteState>> {
+    let path = state_file_at(root, url, public_key)?;
     if crate::util::probe_file(&path, "remote state")?.is_none() {
         return Ok(None);
     }
     let bytes = read_capped(&path, MAX_STATE_BYTES, "remote state")?;
     let state: RemoteState =
         serde_json::from_slice(&bytes).context("parsing the remote replay state")?;
-    state.validate(remote)?;
+    state.validate(url, public_key)?;
     Ok(Some(state))
 }
 
 impl RemoteState {
-    fn validate(&self, remote: &RemotePolicy) -> Result<()> {
+    fn validate(&self, url: &str, public_key: &str) -> Result<()> {
         ensure!(
             self.schema == SCHEMA_VERSION,
             "remote state schema {} is not supported",
             self.schema
         );
         ensure!(
-            Some(self.endpoint.as_str()) == remote.url.as_deref(),
+            self.endpoint == url,
             "remote state belongs to a different endpoint"
         );
         ensure!(
-            Some(self.key_id.as_str()) == remote.key_id.as_deref(),
+            self.key_id == crate::settings::remote_key_id(public_key)?,
             "remote state belongs to a different publisher key"
         );
         ensure!(self.sequence > 0, "remote state has no sequence");
@@ -137,33 +194,40 @@ impl RemoteState {
 /// Check a verified index against the persisted sequence and, when it is new,
 /// persist it atomically.
 pub fn record_state(remote: &RemotePolicy, index: &SignedIndex, now: u64) -> Result<()> {
-    record_state_at(&crate::paths::state_dir()?, remote, index, now)
+    let (url, key) = policy_identity(remote)?;
+    record_state_at(&crate::paths::state_dir()?, url, key, index, now)
 }
 
 pub(crate) fn record_state_at(
     root: &Path,
-    remote: &RemotePolicy,
+    url: &str,
+    public_key: &str,
     index: &SignedIndex,
     now: u64,
 ) -> Result<()> {
-    with_accepted_state(root, remote, index, now, || Ok(()))
+    with_accepted_state(root, url, public_key, index, now, || Ok(()))
 }
 
+/// The accepted-state transaction: lock, decisive replay check, durable
+/// watermark, then `apply`. Callers run the pointer cache install and the unit
+/// import inside `apply` so a rejected sequence never runs content and a
+/// durable watermark always precedes the pointer install.
 pub(crate) fn with_accepted_state<T>(
     root: &Path,
-    remote: &RemotePolicy,
+    url: &str,
+    public_key: &str,
     index: &SignedIndex,
     now: u64,
     apply: impl FnOnce() -> Result<T>,
 ) -> Result<T> {
-    let path = state_file(root, remote)?;
+    let path = state_file_at(root, url, public_key)?;
     let _lock = crate::util::FileLock::acquire(&path.with_extension("json.lock"))?;
     // Decisive replay check: this happens while holding the lock.
-    let existing = load_state_at(root, remote)?;
+    let existing = load_state_at(root, url, public_key)?;
     check_replay(existing.as_ref(), index.pointer())?;
 
     // Durable watermark write: failure prevents apply from running.
-    record_state_while_locked(root, remote, index, now, existing)?;
+    record_state_while_locked(root, url, public_key, index, now, existing)?;
     // The lock remains held until the content operation completes.
     apply()
 }
@@ -204,7 +268,8 @@ fn write_state_durably(path: &Path, bytes: &[u8]) -> Result<()> {
 
 fn record_state_while_locked(
     root: &Path,
-    remote: &RemotePolicy,
+    url: &str,
+    public_key: &str,
     index: &SignedIndex,
     now: u64,
     existing: Option<RemoteState>,
@@ -219,7 +284,7 @@ fn record_state_while_locked(
 
     let state = RemoteState {
         schema: SCHEMA_VERSION,
-        endpoint: remote.url.clone().context("remote has no endpoint")?,
+        endpoint: url.to_string(),
         key_id: pointer.key_id.clone(),
         sequence: pointer.sequence,
         body_sha256: pointer.body_sha256.clone(),
@@ -229,7 +294,7 @@ fn record_state_while_locked(
         compatibility: index.body().compatibility.clone(),
     };
 
-    state.validate(remote)?;
+    state.validate(url, public_key)?;
     let bytes = serde_json::to_vec_pretty(&state)?;
     // The record must fit the same cap the reader applies and must parse back
     // into an equivalent state; otherwise fail before replacing a valid file.
@@ -240,18 +305,19 @@ fn record_state_while_locked(
     );
     let recorded: RemoteState =
         serde_json::from_slice(&bytes).context("round-tripping the remote replay state")?;
-    recorded.validate(remote)?;
-    write_state_durably(&state_file(root, remote)?, &bytes)
+    recorded.validate(url, public_key)?;
+    write_state_durably(&state_file_at(root, url, public_key)?, &bytes)
 }
 
 /// Advisory status for `doctor`: last verified sequence plus machine-level
 /// compatibility mismatches. Does not contact the network.
 pub fn status(remote: &RemotePolicy) -> Result<Option<IndexStatus>> {
-    status_at(&crate::paths::state_dir()?, remote)
+    let (url, key) = policy_identity(remote)?;
+    status_at(&crate::paths::state_dir()?, url, key)
 }
 
-pub(crate) fn status_at(root: &Path, remote: &RemotePolicy) -> Result<Option<IndexStatus>> {
-    let Some(state) = load_state_at(root, remote)? else {
+pub(crate) fn status_at(root: &Path, url: &str, public_key: &str) -> Result<Option<IndexStatus>> {
+    let Some(state) = load_state_at(root, url, public_key)? else {
         return Ok(None);
     };
     let local = super::LocalEnvironment::gather()?;
@@ -270,11 +336,12 @@ pub(crate) fn status_at(root: &Path, remote: &RemotePolicy) -> Result<Option<Ind
 /// Remove the local replay state for an endpoint/key. Admin/dev escape hatch;
 /// a legitimate sequence reset requires re-pinning a new key instead.
 pub fn clear_state(remote: &RemotePolicy) -> Result<()> {
-    clear_state_at(&crate::paths::state_dir()?, remote)
+    let (url, key) = policy_identity(remote)?;
+    clear_state_at(&crate::paths::state_dir()?, url, key)
 }
 
-pub(crate) fn clear_state_at(root: &Path, remote: &RemotePolicy) -> Result<()> {
-    let path = state_file(root, remote)?;
+pub(crate) fn clear_state_at(root: &Path, url: &str, public_key: &str) -> Result<()> {
+    let path = state_file_at(root, url, public_key)?;
     // Serialize with record_state_at: a clear racing a record must not leave
     // the state half-removed/half-recreated.
     let _state_lock = crate::util::FileLock::acquire(&path.with_extension("json.lock"))?;

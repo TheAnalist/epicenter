@@ -1,0 +1,84 @@
+name: publish-units
+
+on:
+  push:
+    branches: [main]
+  schedule:
+    - cron: '0 4 * * 1'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: epicenter-publish-${{ vars.S3_BUCKET }}-${{ vars.S3_PREFIX }}-linux-x64
+  cancel-in-progress: false
+
+jobs:
+  publish:
+    name: publish trusted Linux units
+    runs-on: ubuntu-latest
+    environment: publish
+    timeout-minutes: 90
+    permissions:
+      contents: read
+      id-token: write
+    env:
+      CARGO_HOME: /home/runner/.cargo
+      CARGO_TERM_COLOR: always
+      EPICENTER_REMOTE: s3://${{ vars.S3_BUCKET }}/${{ vars.S3_PREFIX }}
+      EPICENTER_PUBLISHER_STATE: ${{ runner.temp }}/epicenter-publisher
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc # master
+        with:
+          toolchain: 1.91.0
+      - uses: Swatinem/rust-cache@2201cc584a476d1b508be977bbe4b7d1c7a52e9c # v2.9.3
+        with:
+          workspaces: epicenter-crate
+          cache-targets: false
+          cache-on-failure: false
+      - name: Install epicenter
+        run: cargo install --path epicenter-crate --locked
+      - uses: aws-actions/configure-aws-credentials@45666896f5d8e0f10ae255413f3a4cdd03bdc8f5 # v6.3.1
+        with:
+          role-to-assume: ${{ vars.AWS_PUBLISH_ROLE_ARN }}
+          aws-region: ${{ vars.AWS_REGION }}
+          role-session-name: epicenter-publish
+      - name: Build and harvest
+        working-directory: epicenter-crate
+        run: epicenter exec --harvest -- cargo build --locked
+      - name: Rehearse the publish
+        working-directory: epicenter-crate
+        env:
+          EPICENTER_PUBLISHER_KEY: ${{ secrets.EPICENTER_PUBLISHER_KEY }}
+        run: |
+          set -euo pipefail
+          if [ -z "${EPICENTER_PUBLISHER_KEY:-}" ]; then
+            echo "EPICENTER_PUBLISHER_KEY is required; refusing to mint an identity" >&2
+            exit 1
+          fi
+          epicenter store publish --url "$EPICENTER_REMOTE" --tier libraries --profile debug --dry-run \
+            2>&1 | tee "$RUNNER_TEMP/publish-dry-run.log"
+      - name: Publish
+        working-directory: epicenter-crate
+        env:
+          EPICENTER_PUBLISHER_KEY: ${{ secrets.EPICENTER_PUBLISHER_KEY }}
+        run: |
+          set -euo pipefail
+          if [ -z "${EPICENTER_PUBLISHER_KEY:-}" ]; then
+            echo "EPICENTER_PUBLISHER_KEY is required; refusing to mint an identity" >&2
+            exit 1
+          fi
+          epicenter store publish --url "$EPICENTER_REMOTE" --tier libraries --profile debug \
+            2>&1 | tee "$RUNNER_TEMP/publish.log"
+          pattern="$RUNNER_TEMP/seed.pattern"
+          trap 'rm -f "$pattern"' EXIT
+          umask 077
+          printf '%s' "$EPICENTER_PUBLISHER_KEY" > "$pattern"
+          if grep -R -F -q -f "$pattern" "$RUNNER_TEMP"/*.log; then
+            echo "publisher seed appeared in publish logs" >&2
+            exit 1
+          fi

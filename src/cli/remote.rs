@@ -15,18 +15,15 @@ pub(super) fn cmd_publish(args: &PublishArgs, settings: &settings::Settings) -> 
             .clone()
             .context("no `[remote] url`; pass `--url s3://bucket/prefix`")?,
     };
-    let mut expected_key_id = match args.expect_key_id.as_deref() {
-        // A full public key (with or without the `ed25519:` prefix) is
-        // normalized to the short id that signs the index.
-        Some(raw) if settings::is_publisher_key_hex(raw) => {
-            let key = settings::normalize_remote_publisher_key(raw)?;
-            Some(settings::remote_key_id(&key)?)
-        }
-        Some(raw) => Some(raw.to_string()),
+    let mut expected_anchor = match args.expect_key_id.clone() {
+        Some(raw) => Some(raw),
         // A rotation deliberately changes the pinned identity; do not treat
         // the old global pin as an expectation for the new key.
-        None if args.rotate_key => None,
-        None => policy.key_id.clone(),
+        None if args.rotate_key || args.previous_fingerprint.is_some() => None,
+        None => policy
+            .publisher_key
+            .clone()
+            .or_else(|| policy.publisher_key_fingerprint.clone()),
     };
     // Validate and quote every reader handoff value before staging starts: an
     // invalid --reader-url must fail before any object is uploaded, not after
@@ -49,18 +46,21 @@ pub(super) fn cmd_publish(args: &PublishArgs, settings: &settings::Settings) -> 
     let client = std::sync::Arc::new(remote::S3Client::new(&transport)?);
     let source = remote::S3Source::from_client(client.clone());
     let sink = remote::S3Sink::from_client(client);
-    let expected_public_key = args
-        .expect_key_id
-        .as_deref()
-        .filter(|raw| settings::is_publisher_key_hex(raw));
+    let pinned_fingerprint = policy.publisher_key_fingerprint.as_deref().or_else(|| {
+        policy
+            .publisher_key_fingerprints
+            .first()
+            .map(String::as_str)
+    });
     // The publisher state loaded by `remote::publish` is the only authority on
     // whether a missing pointer is a rollback. A bare `publisher.json` is the
     // residue of an upload interrupted before the pointer committed, so it
     // must not refuse a retry on its own.
     let current = fetch_remote_pointer(
         &source,
-        expected_public_key,
+        args.expect_key_id.as_deref(),
         policy.publisher_key.as_deref(),
+        pinned_fingerprint,
         &url,
         args.publisher_state.as_deref(),
     )?;
@@ -70,8 +70,9 @@ pub(super) fn cmd_publish(args: &PublishArgs, settings: &settings::Settings) -> 
     // expectation that blocks the recovery. `--expect-key-id` stays strict.
     if args.expect_key_id.is_none()
         && !args.rotate_key
+        && args.previous_fingerprint.is_none()
         && let Some(current) = &current
-        && expected_key_id.as_deref() != Some(current.pointer.key_id.as_str())
+        && policy.key_id.as_deref() != Some(current.pointer.key_id.as_str())
         && remote::staged_rotation_public_key(
             &url,
             args.publisher_state.as_deref(),
@@ -79,7 +80,7 @@ pub(super) fn cmd_publish(args: &PublishArgs, settings: &settings::Settings) -> 
         )?
         .is_some()
     {
-        expected_key_id = None;
+        expected_anchor = None;
     }
 
     let outcome = remote::publish(&remote::PublishRequest {
@@ -99,11 +100,14 @@ pub(super) fn cmd_publish(args: &PublishArgs, settings: &settings::Settings) -> 
         source_commit: &source_commit,
         ci_job: &ci_job,
         notes: args.notes.as_deref().unwrap_or_default(),
-        expect_key_id: expected_key_id.as_deref(),
+        expect_key_id: expected_anchor.as_deref(),
         rotate_key: args.rotate_key,
         publisher_state: args.publisher_state.as_deref(),
         out_dir: args.out_dir.as_deref(),
         lockfile: args.lockfile.as_deref(),
+        publisher_key_file: args.publisher_key_file.as_deref(),
+        previous_fingerprint: args.previous_fingerprint.as_deref(),
+        expect_fingerprint: args.expect_fingerprint.as_deref(),
     })?;
 
     let heading = if args.rotate_key {
@@ -146,7 +150,12 @@ pub(super) fn cmd_publish(args: &PublishArgs, settings: &settings::Settings) -> 
         outcome.index.body().expires
     );
     println!("  {} {}", label("key id"), outcome.index.pointer().key_id);
-    println!("  {} {}", label("public key"), outcome.public_key);
+    if !args.no_handoff {
+        println!("  {} {}", label("fingerprint"), outcome.fingerprint);
+        if args.print_public_key {
+            println!("  {} {}", label("public key"), outcome.public_key);
+        }
+    }
     println!("  {} {}", label("staging"), outcome.out_dir.display());
     println!(
         "  {} {}",
@@ -181,13 +190,15 @@ pub(super) fn cmd_publish(args: &PublishArgs, settings: &settings::Settings) -> 
         );
     }
     println!();
-    println!("  {}", util::dim("handoff for readers:"));
-    println!(
-        "  epicenter setup --remote-url {} --remote-key {} --remote-tier {}",
-        reader_arg,
-        shell_quote(&outcome.public_key),
-        outcome.tier.as_str()
-    );
+    if !args.no_handoff {
+        println!("  {}", util::dim("handoff for readers:"));
+        println!(
+            "  epicenter setup --remote-url {} --remote-key-fingerprint {} --remote-tier {}",
+            reader_arg,
+            shell_quote(&outcome.fingerprint),
+            outcome.tier.as_str()
+        );
+    }
     println!(
         "  {}",
         util::dim(
@@ -229,8 +240,9 @@ fn shell_quote(value: &str) -> String {
 /// consulted here because it does not prove that a pointer committed.
 fn fetch_remote_pointer(
     source: &dyn remote::RemoteSource,
-    expected_public_key: Option<&str>,
+    expected: Option<&str>,
     pinned_key: Option<&str>,
+    pinned_fingerprint: Option<&str>,
     url: &str,
     publisher_state: Option<&std::path::Path>,
 ) -> Result<Option<remote::RemotePointer>> {
@@ -239,17 +251,30 @@ fn fetch_remote_pointer(
     };
     let pointer: remote::IndexPointer =
         serde_json::from_slice(&fetched.bytes).context("parsing the remote index pointer")?;
-    // No pin configured: the key that signed the pointer must still come from
+    // An explicit pin is a full key or a 32-hex fingerprint; the short key id
+    // is only a display label and is rejected by the core parser.
+    if let Some(raw) = expected {
+        if settings::is_publisher_key_hex(raw) {
+            let key = settings::normalize_remote_publisher_key(raw)?;
+            pointer.verify_signature(&key)?;
+        } else {
+            pointer.verify_fingerprint_signature(raw)?;
+        }
+        return Ok(Some(remote::RemotePointer {
+            pointer,
+            etag: fetched.etag,
+        }));
+    }
+    // No explicit pin: the key that signed the pointer must still come from
     // trusted local publisher state (the active key or a staged rotation
     // candidate), never from the bucket.
-    let verify_key = match expected_public_key.or(pinned_key) {
-        Some(key) => match pointer.verify_signature(key) {
-            Ok(()) => key.to_string(),
+    if let Some(pinned_key) = pinned_key {
+        let verify_key = match pointer.verify_signature(pinned_key) {
+            Ok(()) => pinned_key.to_string(),
             // A rotation can commit the pointer before the candidate is
             // promoted. The candidate is trusted local state, so use its key
             // for this verification and let `remote::publish` heal the split.
-            // An explicit `--expect-key-id` stays strict.
-            Err(err) if expected_public_key.is_none() => {
+            Err(err) => {
                 match remote::staged_rotation_public_key(url, publisher_state, &pointer.key_id)? {
                     Some(local) => local,
                     None => {
@@ -262,15 +287,18 @@ fn fetch_remote_pointer(
                     }
                 }
             }
-            Err(err) => return Err(err),
-        },
-        None => remote::publisher_public_key(url, publisher_state, &pointer.key_id)?.context(
+        };
+        pointer.verify_signature(&verify_key)?;
+    } else if let Some(pinned_fingerprint) = pinned_fingerprint {
+        pointer.verify_fingerprint_signature(pinned_fingerprint)?;
+    } else {
+        let key = remote::publisher_public_key(url, publisher_state, &pointer.key_id)?.context(
             "a remote index exists; verifying it needs the full publisher public key \
-                 (64 hex, not a short key id) via --expect-key-id, `setup --remote-key`, \
-                 or the persistent publisher state directory",
-        )?,
-    };
-    pointer.verify_signature(&verify_key)?;
+             (64 hex) or its 32-hex fingerprint via --expect-key-id, `setup`, or the \
+             persistent publisher state directory",
+        )?;
+        pointer.verify_signature(&key)?;
+    }
     Ok(Some(remote::RemotePointer {
         pointer,
         etag: fetched.etag,
@@ -332,10 +360,15 @@ fn detect_ci_job(explicit: Option<&str>) -> String {
 
 pub(super) fn cmd_fetch(args: &FetchArgs, settings: &settings::Settings) -> Result<()> {
     let policy = settings.remote()?;
-    anyhow::ensure!(
-        policy.enabled,
-        "no remote endpoint configured; set `[remote] url` and `publisher_key`"
-    );
+    if !policy.enabled {
+        if let Some(url) = policy.url.as_deref() {
+            anyhow::bail!(
+                "remote endpoint {url} has no publisher pin; run \
+                 `epicenter setup --remote-url {url} --remote-key-fingerprint <ed25519:...>` once"
+            );
+        }
+        anyhow::bail!("no remote endpoint configured; set `[remote] url` and a publisher pin");
+    }
     let root = config::cache_root()?;
     let store = vault::store_root(&root);
     let cwd = std::env::current_dir()?;
@@ -688,6 +721,9 @@ mod tests {
             publisher_state: Some(state),
             out_dir: Some(out),
             lockfile: None,
+            publisher_key_file: None,
+            previous_fingerprint: None,
+            expect_fingerprint: None,
         }
     }
 
@@ -768,7 +804,8 @@ mod tests {
         // `publisher.json` but no `index.json`) retries at sequence 1. Only
         // `remote::publish` consults the committed publisher state.
         assert!(
-            fetch_remote_pointer(&EmptySource, None, None, "s3://bucket/prefix", None)?.is_none()
+            fetch_remote_pointer(&EmptySource, None, None, None, "s3://bucket/prefix", None)?
+                .is_none()
         );
         Ok(())
     }
@@ -799,8 +836,11 @@ mod tests {
         let store = temp.path().join("store");
         let state = temp.path().join("publisher");
         let out = temp.path().join("out");
+        let seed = temp.path().join("seed.hex");
         let url = "s3://bucket/prefix";
-        let request = publish_request(&store, temp.path(), url, &state, &out);
+        util::write_atomic_private(&seed, format!("{}\n", "11".repeat(32)).as_bytes())?;
+        let mut request = publish_request(&store, temp.path(), url, &state, &out);
+        request.publisher_key_file = Some(&seed);
         let err = match remote::publish(&request) {
             Ok(_) => panic!("no Cargo.lock in the fixture"),
             Err(err) => err,

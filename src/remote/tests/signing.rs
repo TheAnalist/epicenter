@@ -1,4 +1,7 @@
 use super::super::*;
+use super::index::{
+    normalize_publisher_fingerprint, publisher_fingerprint, verify_index_fingerprint,
+};
 use super::support::*;
 use crate::settings;
 use crate::settings::RemoteTier;
@@ -356,5 +359,269 @@ fn publisher_report_mirrors_the_signed_metadata() -> Result<()> {
     assert_eq!(report.tier, RemoteTier::Full);
     assert_eq!(report.endpoints, vec![ENDPOINT.to_string()]);
     assert_eq!(report.body_sha256, index.pointer().body_sha256);
+    assert_eq!(report.public_key, public_key(&key));
+    Ok(())
+}
+
+#[test]
+fn pointer_carries_the_key_and_self_verifies() -> Result<()> {
+    let now = now_secs();
+    let key = signing_key(7);
+    let index = make_index(
+        body_for(&key, now, 30, RemoteTier::Libraries, Vec::new()),
+        &key,
+        now,
+    )?;
+    let pointer = index.pointer();
+
+    assert_eq!(pointer.public_key, public_key(&key));
+    assert_eq!(
+        pointer.key_id,
+        settings::remote_key_id(&pointer.public_key)?
+    );
+    pointer.verify_self(now)?;
+
+    // The field is part of the bytes the signature covers.
+    assert!(
+        pointer
+            .unsigned_bytes()?
+            .windows(10)
+            .any(|window| window == b"public_key"),
+        "the carried key must be signed"
+    );
+    let fp = publisher_fingerprint(&pointer.public_key)?;
+    assert_eq!(fp, fingerprint(&key));
+    assert_eq!(fp.len(), "ed25519:".len() + 32);
+    Ok(())
+}
+
+#[test]
+fn fingerprint_pin_accepts_the_carrying_pointer() -> Result<()> {
+    let now = now_secs();
+    let key = signing_key(7);
+    let index = make_index(
+        body_for(&key, now, 31, RemoteTier::Libraries, Vec::new()),
+        &key,
+        now,
+    )?;
+    let pointer = index.pointer();
+    let fp = fingerprint(&key);
+
+    pointer.verify_fingerprint(&fp, now)?;
+    let pointer_bytes = serde_json::to_vec(pointer)?;
+    verify_index_fingerprint(
+        &pointer_bytes,
+        index.body_bytes(),
+        &fp,
+        RemoteTier::Libraries,
+        ENDPOINT,
+        now,
+    )?;
+    Ok(())
+}
+
+#[test]
+fn fingerprint_pin_rejects_a_substituted_key() -> Result<()> {
+    let now = now_secs();
+    let victim = signing_key(7);
+    let attacker = signing_key(8);
+    let pinned = fingerprint(&victim);
+    let attacker_index = make_index(
+        body_for(&attacker, now, 32, RemoteTier::Libraries, Vec::new()),
+        &attacker,
+        now,
+    )?;
+
+    // A pointer signed by another key fails the pin before any signature work.
+    let err = attacker_index
+        .pointer()
+        .verify_fingerprint(&pinned, now)
+        .expect_err("a substituted signer must fail the fingerprint pin");
+    assert!(
+        format!("{err:#}").contains("does not match the pinned fingerprint"),
+        "{err:#}"
+    );
+
+    // A full-key pin also refuses the substituted index.
+    assert!(
+        attacker_index
+            .pointer()
+            .verify(&public_key(&victim), now)
+            .is_err()
+    );
+
+    // A bucket that copies the victim's key but signs with the attacker's key
+    // cannot forge the signature over that key.
+    let victim_id = settings::remote_key_id(&public_key(&victim))?;
+    let mut forged = attacker_index.pointer().clone();
+    forged.key_id = victim_id.clone();
+    forged.public_key = public_key(&victim);
+    assert!(forged.validate_shape().is_ok(), "the copied shape is valid");
+    let err = forged
+        .verify_fingerprint(&pinned, now)
+        .expect_err("the signature does not cover the copied key");
+    assert!(format!("{err:#}").contains("Ed25519 signature"), "{err:#}");
+    Ok(())
+}
+
+#[test]
+fn fingerprint_pin_requires_the_carried_key() -> Result<()> {
+    let now = now_secs();
+    let key = signing_key(7);
+    let index = make_index(
+        body_for(&key, now, 33, RemoteTier::Libraries, Vec::new()),
+        &key,
+        now,
+    )?;
+    let legacy = legacy_pointer(&index, &key)?;
+    let legacy_bytes = serde_json::to_vec(&legacy)?;
+    assert!(
+        !legacy_bytes
+            .windows(10)
+            .any(|window| window == b"public_key"),
+        "the legacy pointer omits the field"
+    );
+
+    // Full-key mode keeps reading the old shape.
+    legacy.verify(&public_key(&key), now)?;
+    verify_index(
+        &legacy_bytes,
+        index.body_bytes(),
+        &public_key(&key),
+        RemoteTier::Libraries,
+        ENDPOINT,
+        now,
+    )?;
+
+    // A fingerprint pin cannot, and says how to fix it.
+    let err = legacy
+        .verify_fingerprint(&fingerprint(&key), now)
+        .expect_err("a pointer without a key cannot satisfy a fingerprint pin");
+    assert!(
+        format!("{err:#}").contains("republish with public key"),
+        "{err:#}"
+    );
+    let err = verify_index_fingerprint(
+        &legacy_bytes,
+        index.body_bytes(),
+        &fingerprint(&key),
+        RemoteTier::Libraries,
+        ENDPOINT,
+        now,
+    )
+    .expect_err("the bytes path must fail the same way");
+    assert!(
+        format!("{err:#}").contains("republish with public key"),
+        "{err:#}"
+    );
+    Ok(())
+}
+
+#[test]
+fn both_pins_must_agree() -> Result<()> {
+    let now = now_secs();
+    let key = signing_key(7);
+    let index = make_index(
+        body_for(&key, now, 34, RemoteTier::Libraries, Vec::new()),
+        &key,
+        now,
+    )?;
+    let pointer = index.pointer();
+    let fp = fingerprint(&key);
+
+    pointer.verify_both(&public_key(&key), &fp, now)?;
+
+    let err = pointer
+        .verify_both(&public_key(&signing_key(8)), &fp, now)
+        .expect_err("disagreeing pins must be refused");
+    assert!(
+        format!("{err:#}").contains("fix the reader configuration"),
+        "{err:#}"
+    );
+    Ok(())
+}
+
+#[test]
+fn malformed_carried_keys_are_rejected() -> Result<()> {
+    let now = now_secs();
+    let key = signing_key(7);
+    let other = signing_key(8);
+    let index = make_index(
+        body_for(&key, now, 35, RemoteTier::Libraries, Vec::new()),
+        &key,
+        now,
+    )?;
+    let pointer = index.pointer();
+
+    let mut not_a_point = pointer.clone();
+    not_a_point.public_key = "ff".repeat(32);
+    assert!(
+        not_a_point.validate_shape().is_err(),
+        "a non-canonical Ed25519 point must be rejected"
+    );
+
+    let mut uppercase = pointer.clone();
+    uppercase.public_key = uppercase.public_key.to_ascii_uppercase();
+    assert!(
+        uppercase.validate_shape().is_err(),
+        "keys are lowercase hex"
+    );
+
+    let mut wrong_id = pointer.clone();
+    wrong_id.public_key = public_key(&other);
+    assert!(
+        format!("{:#}", wrong_id.validate_shape().unwrap_err()).contains("does not match"),
+        "a key whose id differs from the signed key id must be rejected"
+    );
+    Ok(())
+}
+
+#[test]
+fn self_verification_detects_tampering() -> Result<()> {
+    let now = now_secs();
+    let key = signing_key(7);
+    let index = make_index(
+        body_for(&key, now, 36, RemoteTier::Libraries, Vec::new()),
+        &key,
+        now,
+    )?;
+    let pointer = index.pointer();
+    pointer.verify_self(now)?;
+
+    let mut swapped = pointer.clone();
+    swapped.public_key = public_key(&signing_key(8));
+    swapped.key_id = settings::remote_key_id(&swapped.public_key)?;
+    assert!(
+        swapped.verify_self_signature().is_err(),
+        "the signature must cover the carried key"
+    );
+
+    let mut tampered = pointer.clone();
+    tampered.sequence += 1;
+    assert!(
+        tampered.verify_self_signature().is_err(),
+        "any signed-field change must break self-verification"
+    );
+    Ok(())
+}
+
+#[test]
+fn sixteen_hex_pins_are_rejected() -> Result<()> {
+    let now = now_secs();
+    let key = signing_key(7);
+    let index = make_index(
+        body_for(&key, now, 37, RemoteTier::Libraries, Vec::new()),
+        &key,
+        now,
+    )?;
+    let short_id = settings::remote_key_id(&public_key(&key))?;
+
+    let err =
+        normalize_publisher_fingerprint(&short_id).expect_err("the 16-hex display id is not a pin");
+    assert!(format!("{err:#}").contains("16-hex"), "{err:#}");
+    assert!(index.pointer().verify_fingerprint(&short_id, now).is_err());
+
+    // A full key is not a fingerprint.
+    assert!(normalize_publisher_fingerprint(&public_key(&key)).is_err());
     Ok(())
 }

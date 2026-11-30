@@ -17,6 +17,20 @@ pub(super) fn public_key(key: &SigningKey) -> String {
     crate::vault::hex_encode(&key.verifying_key().to_bytes())
 }
 
+/// The 128-bit reader pin derived from the key.
+pub(super) fn fingerprint(key: &SigningKey) -> String {
+    super::super::index::publisher_fingerprint(&public_key(key)).unwrap()
+}
+
+/// Re-sign the pointer without its carried public key, modelling an rc.0
+/// pointer that only a full-key pin can verify.
+pub(super) fn legacy_pointer(index: &SignedIndex, key: &SigningKey) -> Result<IndexPointer> {
+    let mut pointer = index.pointer().clone();
+    pointer.public_key.clear();
+    pointer.sign(key)?;
+    Ok(pointer)
+}
+
 pub(super) fn local_environment() -> LocalEnvironment {
     // Must be absolute on the host running the test: `/opt/...` is not an
     // absolute Windows path (it has no drive/UNC prefix).
@@ -135,9 +149,13 @@ pub(super) fn remote_policy(public: &str) -> settings::RemotePolicy {
     settings::RemotePolicy {
         tier: RemoteTier::Libraries,
         tier_source: Source::Global,
+        source: Source::Global,
         enabled: true,
         url: Some("https://cache.example/root".to_string()),
         publisher_key: Some(public.to_string()),
+        publisher_key_fingerprint: None,
+        publisher_key_fingerprints: Vec::new(),
+        min_sequence: None,
         key_id: Some(settings::remote_key_id(public).unwrap()),
         cache: std::path::PathBuf::from("/tmp/remote-cache"),
         transport: RemoteTransport::AnonymousHttps,

@@ -1,0 +1,41 @@
+name: remote-e2e
+
+on:
+  pull_request:
+  schedule:
+    - cron: '0 2 * * *'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: remote-e2e-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  minio-tls:
+    name: MinIO TLS publisher/reader
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    env:
+      CARGO_HOME: /home/runner/.cargo
+      CARGO_TERM_COLOR: always
+      MINIO_IMAGE: minio/minio:RELEASE.2024-12-18T13-15-44Z
+      MC_IMAGE: minio/mc:RELEASE.2024-11-21T17-21-54Z
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc # master
+        with:
+          toolchain: 1.91.0
+      - uses: Swatinem/rust-cache@2201cc584a476d1b508be977bbe4b7d1c7a52e9c # v2.9.3
+        with:
+          workspaces: epicenter-crate
+          cache-targets: false
+          cache-on-failure: false
+      - name: Build epicenter
+        run: cargo build --release --locked --manifest-path epicenter-crate/Cargo.toml
+      - name: Verified remote units over TLS MinIO
+        run: bash scripts/remote-e2e.sh
+        env:
+          EPICENTER_BIN: ${{ github.workspace }}/epicenter-crate/target/release/epicenter

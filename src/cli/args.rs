@@ -135,15 +135,56 @@ pub(super) struct SetupArgs {
     pub(super) remote_url: Option<String>,
     /// Pinned Ed25519 publisher public key, as 64 hex characters or a file
     /// containing it. Obtain it from CI/admin, never from the bucket.
-    #[arg(long, value_name = "HEX|FILE", conflicts_with = "remote_off")]
+    #[arg(
+        long,
+        value_name = "HEX|FILE",
+        conflicts_with_all = ["remote_off", "remote_key_fingerprint", "publisher_key_file"]
+    )]
     pub(super) remote_key: Option<String>,
+    /// Pinned 32-hex publisher-key fingerprint (`ed25519:` + 32 hex). The
+    /// 16-hex display id is rejected.
+    #[arg(
+        long,
+        value_name = "FP",
+        conflicts_with_all = ["remote_off", "remote_key", "publisher_key_file"]
+    )]
+    pub(super) remote_key_fingerprint: Option<String>,
+    /// Derive the publisher pin from an external 64-hex seed file. The seed is
+    /// never printed or stored in the config.
+    #[arg(
+        long,
+        value_name = "FILE",
+        conflicts_with_all = ["remote_off", "remote_key", "remote_key_fingerprint"]
+    )]
+    pub(super) publisher_key_file: Option<PathBuf>,
+    /// Accept a first-use publisher pin without prompting. CI never prompts.
+    #[arg(long, conflicts_with_all = ["remote_off", "require_pin"])]
+    pub(super) trust_on_first_use: bool,
+    /// Accept the first-use pin non-interactively (the explicit --yes path).
+    #[arg(long, conflicts_with = "remote_off")]
+    pub(super) yes: bool,
+    /// Refuse first use: require a pin from a flag, the seed, or existing state.
+    #[arg(
+        long,
+        conflicts_with_all = ["remote_off", "trust_on_first_use"]
+    )]
+    pub(super) require_pin: bool,
     /// Remote artifact tier written to the global `[remote]` table.
     #[arg(long, value_enum, conflicts_with = "remote_off")]
     pub(super) remote_tier: Option<RemoteTierArg>,
     /// Remove the global `[remote]` policy table.
     #[arg(
         long,
-        conflicts_with_all = ["remote_url", "remote_key", "remote_tier"]
+        conflicts_with_all = [
+            "remote_url",
+            "remote_key",
+            "remote_key_fingerprint",
+            "publisher_key_file",
+            "trust_on_first_use",
+            "yes",
+            "require_pin",
+            "remote_tier"
+        ]
     )]
     pub(super) remote_off: bool,
     /// Print the effective policy and the exact config diff; write nothing.
@@ -170,6 +211,10 @@ pub(super) struct SetupArgs {
             "cargo_home",
             "remote_url",
             "remote_key",
+            "remote_key_fingerprint",
+            "publisher_key_file",
+            "trust_on_first_use",
+            "require_pin",
             "remote_tier",
             "remote_off",
             "preset",
@@ -372,9 +417,26 @@ pub(super) struct PublishArgs {
     /// Free-form publisher note; never put credentials here.
     #[arg(long)]
     pub(super) notes: Option<String>,
-    /// Pin expected publisher key id (or 64-hex public key).
+    /// Pin the expected publisher identity: a 64-hex public key or a 32-hex
+    /// fingerprint (`ed25519:` optional). A 16-hex display id is rejected.
     #[arg(long)]
     pub(super) expect_key_id: Option<String>,
+    /// Fingerprint (or full public key) of the key that signed the current
+    /// index. Required with --expect-fingerprint to rotate an external seed.
+    #[arg(long, value_name = "FP|KEY")]
+    pub(super) previous_fingerprint: Option<String>,
+    /// Expected fingerprint (or full public key) of the new external key.
+    #[arg(long, value_name = "FP|KEY")]
+    pub(super) expect_fingerprint: Option<String>,
+    /// Explicit 64-hex publisher seed file (highest precedence).
+    #[arg(long, value_name = "FILE")]
+    pub(super) publisher_key_file: Option<PathBuf>,
+    /// Print the full publisher public key in addition to the fingerprint.
+    #[arg(long)]
+    pub(super) print_public_key: bool,
+    /// Do not print the reader handoff, fingerprint or public key.
+    #[arg(long)]
+    pub(super) no_handoff: bool,
     /// Rotate the publisher identity and print the new pin.
     #[arg(long)]
     pub(super) rotate_key: bool,
@@ -536,7 +598,30 @@ pub(super) enum StoreCommand {
     /// Verify and import compatible remote units without running a build.
     #[command(hide = true)]
     Fetch(FetchArgs),
+    /// Inspect the publisher public key without ever printing the seed.
+    #[command(hide = true)]
+    Key {
+        #[command(subcommand)]
+        command: KeyCommand,
+    },
     /// CI-only: sign one store generation and upload the immutable object tree.
     #[command(hide = true)]
     Publish(PublishArgs),
+}
+
+#[derive(Subcommand)]
+pub(super) enum KeyCommand {
+    /// Derive the public key and fingerprint from the seed file, the
+    /// environment, or managed publisher state.
+    Show(KeyShowArgs),
+}
+
+#[derive(clap::Args)]
+pub(super) struct KeyShowArgs {
+    /// Explicit 64-hex seed file (highest precedence).
+    #[arg(long, value_name = "FILE")]
+    pub(super) publisher_key_file: Option<PathBuf>,
+    /// Persistent directory holding managed publisher state.
+    #[arg(long)]
+    pub(super) publisher_state: Option<PathBuf>,
 }

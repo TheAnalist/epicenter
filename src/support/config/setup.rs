@@ -114,6 +114,7 @@ pub struct SetupOptions<'a> {
     /// Resolved, normalized remote values; `None` leaves each field alone.
     pub remote_url: Option<&'a str>,
     pub remote_key: Option<&'a str>,
+    pub remote_key_fingerprint: Option<&'a str>,
     pub remote_tier: Option<RemoteTier>,
     pub remote_off: bool,
     pub dry_run: bool,
@@ -372,8 +373,21 @@ pub fn setup(opts: &SetupOptions<'_>, settings: &Settings) -> Result<SetupReport
         }
         if let Some(key) = opts.remote_key {
             settings_changed |= set_remote_key(&mut settings_text, "publisher_key", key)?;
+            settings_changed |= remove_remote_key(&mut settings_text, "publisher_key_fingerprint")?;
+            settings_changed |=
+                remove_remote_key(&mut settings_text, "publisher_key_fingerprints")?;
         }
-        if opts.remote_url.is_some() || opts.remote_key.is_some() {
+        if let Some(fingerprint) = opts.remote_key_fingerprint {
+            settings_changed |=
+                set_remote_key(&mut settings_text, "publisher_key_fingerprint", fingerprint)?;
+            settings_changed |= remove_remote_key(&mut settings_text, "publisher_key")?;
+            settings_changed |=
+                remove_remote_key(&mut settings_text, "publisher_key_fingerprints")?;
+        }
+        if opts.remote_url.is_some()
+            || opts.remote_key.is_some()
+            || opts.remote_key_fingerprint.is_some()
+        {
             let parsed: settings::FileConfig = toml::from_str(&settings_text)
                 .context("parsing the global epicenter.toml after the remote edit")?;
             let remote = parsed.remote.unwrap_or_default();
@@ -383,10 +397,17 @@ pub fn setup(opts: &SetupOptions<'_>, settings: &Settings) -> Result<SetupReport
             if let Some(key) = remote.publisher_key.as_deref() {
                 settings::normalize_remote_publisher_key(key)?;
             }
-            if remote.url.is_some() && remote.publisher_key.is_none() {
+            if let Some(fingerprint) = remote.publisher_key_fingerprint.as_deref() {
+                crate::remote::normalize_publisher_fingerprint(fingerprint)?;
+            }
+            if remote.url.is_some()
+                && remote.publisher_key.is_none()
+                && remote.publisher_key_fingerprint.is_none()
+                && remote.publisher_key_fingerprints.is_empty()
+            {
                 anyhow::bail!(
-                    "`[remote] url` requires a pinned `publisher_key`; \
-                     pass `--remote-key` for the first setup"
+                    "`[remote] url` requires a publisher pin; pass `--remote-key`, \
+                     `--remote-key-fingerprint`, `--publisher-key-file`, or accept first use"
                 );
             }
         }
@@ -605,6 +626,20 @@ fn set_remote_key(text: &mut String, key: &str, wanted: &str) -> Result<bool> {
         .context("`[remote]` must be a table, not an inline value")?;
     remote.insert(key, value(wanted));
     *text = doc.to_string();
+    Ok(*text != before)
+}
+
+/// Remove one key from the `[remote]` table, preserving the rest. Returns
+/// whether the text changed.
+fn remove_remote_key(text: &mut String, key: &str) -> Result<bool> {
+    let before = text.clone();
+    let mut doc: DocumentMut = text.parse().context("parsing the global epicenter.toml")?;
+    let Some(remote) = doc.get_mut("remote").and_then(Item::as_table_mut) else {
+        return Ok(false);
+    };
+    if remote.remove(key).is_some() {
+        *text = doc.to_string();
+    }
     Ok(*text != before)
 }
 

@@ -1,7 +1,7 @@
 //! Reader orchestration: verify a signed index, select compatible units,
 //! fetch only their blobs, and import them into the local vault.
 
-use anyhow::{Context, Result};
+use anyhow::{Context, Result, bail, ensure};
 use rayon::prelude::*;
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
@@ -109,22 +109,28 @@ pub fn fetch_and_import(request: &FetchRequest<'_>) -> Result<FetchReport> {
             ));
         }
     };
-    let pinned = request
+    let endpoint = request
         .remote
-        .publisher_key
+        .url
         .as_deref()
-        .context("remote is enabled without a pinned publisher key")?;
-    if let Err(err) = pointer.verify(pinned, request.now) {
-        return Ok(tampered(report, format!("{err:#}")));
-    }
+        .context("remote is enabled without an endpoint")?;
+    // Verification order: parse, embedded key, pin, key_id, signature, then the
+    // sequence floor. Only a pin authenticates the key; the bucket never does.
+    let verified_key = match verify_pointer(request.remote, &pointer, request.now) {
+        Ok(key) => key,
+        Err(err) => return Ok(tampered(report, format!("{err:#}"))),
+    };
     report.sequence = pointer.sequence;
     report.key_id = pointer.key_id.clone();
+    if let Err(err) = check_min_sequence(request.remote, pointer.sequence) {
+        return Ok(fallback(report, format!("{err:#}")));
+    }
 
     let state_root = match request.state_root {
         Some(root) => root.to_path_buf(),
         None => crate::paths::state_dir()?,
     };
-    if let Err(err) = state::check_pointer_at(&state_root, request.remote, &pointer) {
+    if let Err(err) = state::check_pointer_at(&state_root, endpoint, &verified_key, &pointer) {
         return Ok(fallback(report, format!("{err:#}")));
     }
 
@@ -162,15 +168,10 @@ pub fn fetch_and_import(request: &FetchRequest<'_>) -> Result<FetchReport> {
         }
     };
 
-    let endpoint = request
-        .remote
-        .url
-        .as_deref()
-        .context("remote is enabled without an endpoint")?;
     let index = match verify_index(
         &pointer_bytes,
         &body_bytes,
-        pinned,
+        &verified_key,
         request.remote.tier,
         endpoint,
         request.now,
@@ -205,9 +206,14 @@ pub fn fetch_and_import(request: &FetchRequest<'_>) -> Result<FetchReport> {
         return Ok(report);
     }
     if candidates.is_empty() {
-        match state::with_accepted_state(&state_root, request.remote, &index, request.now, || {
-            cache.install_pointer(&pointer_bytes)
-        }) {
+        match state::with_accepted_state(
+            &state_root,
+            endpoint,
+            &verified_key,
+            &index,
+            request.now,
+            || cache.install_pointer(&pointer_bytes),
+        ) {
             Ok(_) => return Ok(report),
             Err(err) => return Ok(fallback(report, format!("{err:#}"))),
         }
@@ -244,9 +250,14 @@ pub fn fetch_and_import(request: &FetchRequest<'_>) -> Result<FetchReport> {
         report.files = 0;
         report.bytes = 0;
 
-        match state::with_accepted_state(&state_root, request.remote, &index, request.now, || {
-            cache.install_pointer(&pointer_bytes)
-        }) {
+        match state::with_accepted_state(
+            &state_root,
+            endpoint,
+            &verified_key,
+            &index,
+            request.now,
+            || cache.install_pointer(&pointer_bytes),
+        ) {
             Ok(_) => return Ok(report),
             Err(err) => return Ok(fallback(report, format!("{err:#}"))),
         }
@@ -258,11 +269,14 @@ pub fn fetch_and_import(request: &FetchRequest<'_>) -> Result<FetchReport> {
         } else {
             "store is read-only and the cache store is not writable".to_string()
         });
-        if let Err(err) =
-            state::with_accepted_state(&state_root, request.remote, &index, request.now, || {
-                cache.install_pointer(&pointer_bytes)
-            })
-        {
+        if let Err(err) = state::with_accepted_state(
+            &state_root,
+            endpoint,
+            &verified_key,
+            &index,
+            request.now,
+            || cache.install_pointer(&pointer_bytes),
+        ) {
             // No content was imported. Preserve the actionable read-only fallback
             // and report that the accepted sequence could not be recorded.
             report.warning = Some(format!("recording remote state: {err:#}"));
@@ -309,7 +323,8 @@ pub fn fetch_and_import(request: &FetchRequest<'_>) -> Result<FetchReport> {
 
     let (imported, cache_used) = match state::with_accepted_state(
         &state_root,
-        request.remote,
+        endpoint,
+        &verified_key,
         &index,
         request.now,
         || -> Result<(ImportReport, bool)> {
@@ -447,6 +462,83 @@ fn tampered(mut report: FetchReport, reason: impl Into<String>) -> FetchReport {
     report.warning = Some(reason.into());
     report.fallback = Some("remote content failed verification".to_string());
     report
+}
+
+/// Authenticate the pointer against the configured pin and return the public
+/// key the body must be verified with. The bucket only supplies the key; the
+/// fingerprint (or full-key) pin is what makes it trusted. There is no silent
+/// trust-on-first-use in `exec`/`fetch`.
+fn verify_pointer(remote: &RemotePolicy, pointer: &IndexPointer, now: u64) -> Result<String> {
+    let pinned = remote
+        .publisher_key
+        .as_deref()
+        .map(crate::settings::normalize_remote_publisher_key)
+        .transpose()?;
+    let fingerprints = accepted_fingerprints(remote)?;
+
+    match (pinned.as_deref(), fingerprints.as_slice()) {
+        (Some(pinned), []) => {
+            pointer.verify(pinned, now)?;
+            Ok(pinned.to_string())
+        }
+        (None, []) => bail!(
+            "remote is enabled without a publisher pin; set publisher_key or \
+             publisher_key_fingerprint"
+        ),
+        (None, fingerprints) => {
+            ensure!(
+                !pointer.public_key.is_empty(),
+                "remote index pointer carries no publisher public key; a fingerprint pin \
+                 cannot verify it — ask CI to republish"
+            );
+            let actual = super::publisher_fingerprint(&pointer.public_key)?;
+            let Some(pinned) = fingerprints.iter().find(|pinned| **pinned == actual) else {
+                bail!(
+                    "remote publisher fingerprint {actual} is not pinned; refusing the \
+                     bucket's key"
+                );
+            };
+            pointer.verify_fingerprint(pinned.as_str(), now)?;
+            Ok(pointer.public_key.clone())
+        }
+        (Some(pinned), fingerprints) => {
+            let expected = super::publisher_fingerprint(pinned)?;
+            ensure!(
+                fingerprints.iter().any(|pinned| **pinned == expected),
+                "the pinned publisher key has fingerprint {expected}, which is not in the \
+                 configured fingerprint pins; fix the reader configuration"
+            );
+            pointer.verify_both(pinned, &expected, now)?;
+            Ok(pinned.to_string())
+        }
+    }
+}
+
+/// The accepted 128-bit fingerprints from the single and rotation-list pins.
+fn accepted_fingerprints(remote: &RemotePolicy) -> Result<Vec<String>> {
+    let mut out = Vec::new();
+    if let Some(single) = remote.publisher_key_fingerprint.as_deref() {
+        out.push(super::normalize_publisher_fingerprint(single)?);
+    }
+    for raw in &remote.publisher_key_fingerprints {
+        out.push(super::normalize_publisher_fingerprint(raw)?);
+    }
+    out.sort();
+    out.dedup();
+    Ok(out)
+}
+
+/// Optional replay floor: a fresh reader has no local watermark, so CI pins a
+/// minimum sequence to reject an older signed index. Applied only after the
+/// signature check and before any body import or pointer install.
+fn check_min_sequence(remote: &RemotePolicy, sequence: u64) -> Result<()> {
+    if let Some(floor) = remote.min_sequence {
+        ensure!(
+            sequence >= floor,
+            "remote index sequence {sequence} is below the configured minimum sequence {floor}"
+        );
+    }
+    Ok(())
 }
 
 fn overlaps(left: &Path, right: &Path) -> bool {

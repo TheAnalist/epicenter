@@ -11,6 +11,7 @@
 use anyhow::{Context, Result, bail, ensure};
 use ed25519_dalek::{Signature, Signer, SigningKey, VerifyingKey};
 use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
 use std::collections::{HashMap, HashSet};
 use std::path::Path;
 
@@ -33,6 +34,11 @@ pub(crate) const MAX_NOTES_BYTES: usize = 16 * 1024;
 pub struct IndexPointer {
     pub schema: u32,
     pub key_id: String,
+    /// Full Ed25519 public key carried for fingerprint pins. Absent in legacy
+    /// pointers, which stay readable under a full-key pin. Signed like every
+    /// other field, so it cannot be swapped under a valid signature.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub public_key: String,
     pub sequence: u64,
     pub created: u64,
     pub expires: u64,
@@ -56,12 +62,48 @@ impl IndexPointer {
         Ok(())
     }
 
-    /// Verify the signature against the pinned public key and check the
+    /// Verify the signature against the pinned full public key and check the
     /// sequence/expiry window. Also rejects a pointer whose key id does not
     /// match the pinned key: rotation happens only through the trusted
     /// CI/admin channel.
     pub fn verify(&self, pinned_public_key: &str, now: u64) -> Result<()> {
         self.verify_signature(pinned_public_key)?;
+        self.validate_time(now)
+    }
+
+    /// Verify against a pinned **fingerprint** (`ed25519:` + 32 hex). The
+    /// pointer must carry its public key; the pin is compared before the
+    /// signature so a substituted signer is rejected even if it signs
+    /// correctly.
+    pub fn verify_fingerprint(&self, pinned_fingerprint: &str, now: u64) -> Result<()> {
+        self.verify_fingerprint_signature(pinned_fingerprint)?;
+        self.validate_time(now)
+    }
+
+    /// Both a full key and a fingerprint are pinned: they must name the same
+    /// publisher, then the fingerprint path applies.
+    pub fn verify_both(
+        &self,
+        pinned_public_key: &str,
+        pinned_fingerprint: &str,
+        now: u64,
+    ) -> Result<()> {
+        let key = settings::normalize_remote_publisher_key(pinned_public_key)?;
+        let expected = publisher_fingerprint(&key)?;
+        let pinned = normalize_publisher_fingerprint(pinned_fingerprint)?;
+        ensure!(
+            expected == pinned,
+            "the pinned publisher key has fingerprint {expected} but the pinned fingerprint is \
+             {pinned}; fix the reader configuration"
+        );
+        self.verify_fingerprint(&pinned, now)
+    }
+
+    /// Self-consistency check with the key carried in the pointer: no pin is
+    /// consulted. This is what first-use and the publisher use before trust
+    /// (or rotation) is established.
+    pub fn verify_self(&self, now: u64) -> Result<()> {
+        self.verify_self_signature()?;
         self.validate_time(now)
     }
 
@@ -83,18 +125,75 @@ impl IndexPointer {
             self.key_id,
             expected
         );
+        if !self.public_key.is_empty() {
+            ensure!(
+                self.public_key == pinned,
+                "remote index carries a public key that does not match the pinned publisher; \
+                 rotate the pin only through the trusted CI/admin channel"
+            );
+        }
+        self.verify_with(&pinned)
+    }
+
+    /// Fingerprint-pin check without the expiry window.
+    pub fn verify_fingerprint_signature(&self, pinned_fingerprint: &str) -> Result<()> {
+        self.validate_shape()?;
+        ensure!(
+            !self.signature.is_empty(),
+            "remote index pointer is not signed"
+        );
+        ensure!(
+            !self.public_key.is_empty(),
+            "remote index does not carry its publisher public key; republish with public key at \
+             the configured endpoint, or pin the full 64-hex public key instead"
+        );
+        let pinned = normalize_publisher_fingerprint(pinned_fingerprint)?;
+        let actual = publisher_fingerprint(&self.public_key)?;
+        ensure!(
+            actual == pinned,
+            "remote index public key fingerprint {actual} does not match the pinned fingerprint \
+             {pinned}; the index was signed by a different publisher"
+        );
+        self.verify_with(&self.public_key)
+    }
+
+    /// Embedded-key self-consistency check without the expiry window.
+    pub fn verify_self_signature(&self) -> Result<()> {
+        self.validate_shape()?;
+        ensure!(
+            !self.signature.is_empty(),
+            "remote index pointer is not signed"
+        );
+        ensure!(
+            !self.public_key.is_empty(),
+            "remote index does not carry its publisher public key; republish with public key at \
+             the configured endpoint, or pin the full 64-hex public key instead"
+        );
+        self.verify_with(&self.public_key)
+    }
+
+    fn verify_with(&self, public_key: &str) -> Result<()> {
         let signature = crate::vault::hex_decode(&self.signature, "index signature")?;
         let signature: [u8; 64] = signature
             .try_into()
             .map_err(|_| anyhow::anyhow!("index signature must be 64 bytes"))?;
         let signature = Signature::from_bytes(&signature);
-        let key = verifying_key(&pinned)?;
+        let key = verifying_key(public_key)?;
         key.verify_strict(&signing_message(&self.unsigned_bytes()?), &signature)
             .map_err(|_| anyhow::anyhow!("remote index failed its Ed25519 signature check"))
     }
 
     pub fn validate_shape(&self) -> Result<()> {
         self.meta().validate_shape()?;
+        if !self.public_key.is_empty() {
+            super::validate::lower_hex(&self.public_key, 64, "remote index public key")?;
+            verifying_key(&self.public_key)?;
+            ensure!(
+                settings::remote_key_id(&self.public_key)? == self.key_id,
+                "remote index key id {} does not match its carried public key",
+                self.key_id
+            );
+        }
         super::validate::lower_hex(&self.body_sha256, 64, "index body SHA-256")?;
         ensure!(
             (1..=MAX_INDEX_BODY_BYTES).contains(&self.body_size),
@@ -404,6 +503,9 @@ impl PublisherMetadata {
 pub struct PublisherReport {
     pub schema: u32,
     pub key_id: String,
+    /// Publisher public key carried by the signed pointer, for diagnostics.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub public_key: String,
     pub sequence: u64,
     pub body_sha256: String,
     pub tier: RemoteTier,
@@ -416,6 +518,7 @@ pub fn publisher_report(index: &SignedIndex) -> Result<Vec<u8>> {
     let report = PublisherReport {
         schema: index.pointer.schema,
         key_id: index.pointer.key_id.clone(),
+        public_key: index.pointer.public_key.clone(),
         sequence: index.pointer.sequence,
         body_sha256: index.pointer.body_sha256.clone(),
         tier: index.body.tier,
@@ -479,9 +582,11 @@ pub fn make_index(body: IndexBody, key: &SigningKey, now: u64) -> Result<SignedI
         body_bytes.len()
     );
     let meta = body.meta();
+    let public_key = crate::vault::hex_encode(&key.verifying_key().to_bytes());
     let mut pointer = IndexPointer {
         schema: meta.schema,
         key_id: meta.key_id.to_string(),
+        public_key,
         sequence: meta.sequence,
         created: meta.created,
         expires: meta.expires,
@@ -575,6 +680,53 @@ pub fn verify_index(
         serde_json::from_slice(pointer_bytes).context("parsing the remote index pointer")?;
     pointer.verify(pinned_public_key, now)?;
     finish_index(pointer, body_bytes, reader, endpoint, now)
+}
+
+/// Parse and fully verify an index under a fingerprint pin. The pointer must
+/// carry its public key; the key is checked against the pin before the
+/// signature.
+pub fn verify_index_fingerprint(
+    pointer_bytes: &[u8],
+    body_bytes: &[u8],
+    pinned_fingerprint: &str,
+    reader: RemoteTier,
+    endpoint: &str,
+    now: u64,
+) -> Result<VerifiedIndex> {
+    ensure!(
+        pointer_bytes.len() as u64 <= MAX_INDEX_POINTER_BYTES,
+        "remote index pointer is too large"
+    );
+    let pointer: IndexPointer =
+        serde_json::from_slice(pointer_bytes).context("parsing the remote index pointer")?;
+    pointer.verify_fingerprint(pinned_fingerprint, now)?;
+    finish_index(pointer, body_bytes, reader, endpoint, now)
+}
+
+/// The reader trust pin for a publisher key: `ed25519:` + `SHA-256(key)[..16]`
+/// (32 lowercase hex, 128 bits). The 16-hex key id is only a display label and
+/// is never a pin.
+pub fn publisher_fingerprint(public_key: &str) -> Result<String> {
+    let key = settings::normalize_remote_publisher_key(public_key)?;
+    let bytes = crate::vault::hex_decode(&key, "publisher public key")?;
+    let digest = Sha256::digest(bytes);
+    Ok(format!(
+        "ed25519:{}",
+        crate::vault::hex_encode(&digest[..16])
+    ))
+}
+
+/// Normalize a pinned fingerprint, rejecting the too-short 16-hex key id.
+pub fn normalize_publisher_fingerprint(raw: &str) -> Result<String> {
+    let raw = raw.trim();
+    let hex = raw.strip_prefix("ed25519:").unwrap_or(raw);
+    ensure!(
+        hex.len() != 16,
+        "a 16-hex key id is a display label, not a trust pin; pin the 32-hex fingerprint \
+         (`ed25519:` + 32 hex) or the full 64-hex public key"
+    );
+    super::validate::lower_hex(hex, 32, "publisher key fingerprint")?;
+    Ok(format!("ed25519:{hex}"))
 }
 
 /// Write a signed pointer/body pair into a local staging tree.
