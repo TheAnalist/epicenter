@@ -140,18 +140,22 @@ pub fn profile(settings: &Settings) -> Result<ProfileSummary> {
     // A fingerprint-only pin has no full key to key the replay state file, so
     // `status` (full-key identity) would report a false error; the sequence
     // line reports the last watermark as unavailable offline.
-    let (remote_index, remote_index_error) = if remote.enabled && remote.publisher_key.is_some() {
-        match crate::remote::status(&remote) {
-            Ok(status) => (status, None),
-            Err(err) => (
-                None,
-                Some(crate::util::safe_display(std::ffi::OsStr::new(&format!(
-                    "{err:#}"
-                )))),
-            ),
-        }
+    let remote_status = if remote.publisher_key.is_some() {
+        Some(crate::remote::status(&remote))
+    } else if !remote.publisher_key_fingerprints.is_empty() {
+        Some(crate::remote::status_fingerprint(&remote))
     } else {
-        (None, None)
+        None
+    };
+    let (remote_index, remote_index_error) = match remote_status {
+        Some(Ok(status)) => (status, None),
+        Some(Err(err)) => (
+            None,
+            Some(crate::util::safe_display(std::ffi::OsStr::new(&format!(
+                "{err:#}"
+            )))),
+        ),
+        None => (None, None),
     };
     // The credential source is a label, never a value; the error text is
     // sanitized so a path with control bytes cannot break the report.

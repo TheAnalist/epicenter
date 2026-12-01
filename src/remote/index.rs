@@ -719,14 +719,20 @@ pub fn publisher_fingerprint(public_key: &str) -> Result<String> {
 /// Normalize a pinned fingerprint, rejecting the too-short 16-hex key id.
 pub fn normalize_publisher_fingerprint(raw: &str) -> Result<String> {
     let raw = raw.trim();
-    let hex = raw.strip_prefix("ed25519:").unwrap_or(raw);
+    let hex = raw
+        .get(.."ed25519:".len())
+        .filter(|prefix| prefix.eq_ignore_ascii_case("ed25519:"))
+        .map_or(raw, |_| &raw["ed25519:".len()..]);
     ensure!(
         hex.len() != 16,
         "a 16-hex key id is a display label, not a trust pin; pin the 32-hex fingerprint \
          (`ed25519:` + 32 hex) or the full 64-hex public key"
     );
-    super::validate::lower_hex(hex, 32, "publisher key fingerprint")?;
-    Ok(format!("ed25519:{hex}"))
+    ensure!(
+        hex.len() == 32 && hex.bytes().all(|byte| byte.is_ascii_hexdigit()),
+        "publisher key fingerprint must be 32 hex characters (128 bits)"
+    );
+    Ok(format!("ed25519:{}", hex.to_ascii_lowercase()))
 }
 
 /// Write a signed pointer/body pair into a local staging tree.

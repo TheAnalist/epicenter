@@ -394,12 +394,7 @@ pub fn setup(opts: &SetupOptions<'_>, settings: &Settings) -> Result<SetupReport
             if let Some(url) = remote.url.as_deref() {
                 settings::normalize_remote_url(url)?;
             }
-            if let Some(key) = remote.publisher_key.as_deref() {
-                settings::normalize_remote_publisher_key(key)?;
-            }
-            if let Some(fingerprint) = remote.publisher_key_fingerprint.as_deref() {
-                crate::remote::normalize_publisher_fingerprint(fingerprint)?;
-            }
+            settings::validate_remote_anchor(&remote)?;
             if remote.url.is_some()
                 && remote.publisher_key.is_none()
                 && remote.publisher_key_fingerprint.is_none()

@@ -45,6 +45,11 @@ fn resolve_remote_pin(
     if args.remote_off {
         return Ok((None, None));
     }
+    // An environment pin already governs this shell. Never turn the endpoint's
+    // carried key into a persistent global pin behind that override.
+    if settings::environment_remote_pin()? {
+        return Ok((None, None));
+    }
     let existing_anchor = settings.global_remote().is_some_and(|remote| {
         remote.publisher_key.is_some()
             || remote.publisher_key_fingerprint.is_some()
@@ -77,6 +82,15 @@ fn first_use_fingerprint(
         anyhow::bail!(
             "anonymous/shared endpoints require a pre-pinned publisher; pass \
              --remote-key-fingerprint or --remote-key"
+        );
+    }
+    // The scheme alone cannot prove that this prefix is private or writable
+    // only by the intended publisher. First use needs an explicit assertion.
+    if !args.trust_on_first_use {
+        anyhow::bail!(
+            "first use cannot verify that {url} is private; after confirming only the intended \
+             publisher can write it, pass --trust-on-first-use, or pass \
+             --remote-key-fingerprint from a trusted channel"
         );
     }
     let mut policy = settings.remote()?;
@@ -136,10 +150,10 @@ fn decide_first_use(
     if ci {
         anyhow::bail!("first-use publisher pin needs --yes in CI; refusing to prompt for trust");
     }
+    if args.trust_on_first_use {
+        return Ok(true);
+    }
     if !interactive {
-        if args.trust_on_first_use {
-            return Ok(true);
-        }
         anyhow::bail!(
             "first-use publisher pin needs --yes in a non-interactive run \
              (or --trust-on-first-use outside CI)"
@@ -299,16 +313,19 @@ pub(super) fn cmd_setup(args: &SetupArgs, settings: &settings::Settings) -> Resu
         .as_deref()
         .map(settings::normalize_remote_url)
         .transpose()?;
-    let (remote_key, remote_key_fingerprint) =
-        resolve_remote_pin(args, remote_url.as_deref(), settings)?;
+    let existing = settings.global_remote();
+    // Resolve the effective URL once: a configured endpoint can trigger
+    // first-use just like an explicit --remote-url, but only the explicit
+    // override is written back.
+    let effective_url = remote_url
+        .as_deref()
+        .or(existing.and_then(|remote| remote.url.as_deref()));
+    let (remote_key, remote_key_fingerprint) = resolve_remote_pin(args, effective_url, settings)?;
     let remote_tier = args.remote_tier.map(Into::into);
     if !args.remote_off {
-        let existing = settings.global_remote();
-        let effective_url = remote_url
-            .as_deref()
-            .or(existing.and_then(|remote| remote.url.as_deref()));
         let has_anchor = remote_key.is_some()
             || remote_key_fingerprint.is_some()
+            || settings::environment_remote_pin()?
             || existing.is_some_and(|remote| {
                 remote.publisher_key.is_some()
                     || remote.publisher_key_fingerprint.is_some()
@@ -824,7 +841,7 @@ mod first_use_tests {
     #[test]
     fn accepted_first_use_yields_the_32_hex_fingerprint() {
         let (pointer, fingerprint) = signed_pointer();
-        let args = setup_args(&["--remote-url", "s3://bucket/prefix"]);
+        let args = setup_args(&["--remote-url", "s3://bucket/prefix", "--trust-on-first-use"]);
         let probe = FirstUseProbe {
             pointer: Some(pointer),
             interactive: true,
@@ -868,18 +885,24 @@ mod first_use_tests {
                 &settings::Settings::default(),
             )
         })
-        .expect_err("non-interactive first use needs --yes");
+        .expect_err("first use needs an explicit private-endpoint assertion");
 
         // No pin is produced, so `cmd_setup` bails before `config::setup` writes.
-        assert!(format!("{err:#}").contains("--yes"), "{err:#}");
+        assert!(format!("{err:#}").contains("trust-on-first-use"), "{err:#}");
     }
 
     #[test]
     fn ci_first_use_never_prompts_or_accepts_supplied_input() {
         let (pointer, _) = signed_pointer();
-        for extra in [
-            vec!["--remote-url", "s3://bucket/prefix"],
-            vec!["--remote-url", "s3://bucket/prefix", "--trust-on-first-use"],
+        for (extra, expected) in [
+            (
+                vec!["--remote-url", "s3://bucket/prefix"],
+                "trust-on-first-use",
+            ),
+            (
+                vec!["--remote-url", "s3://bucket/prefix", "--trust-on-first-use"],
+                "CI",
+            ),
         ] {
             let args = setup_args(&extra);
             let probe = FirstUseProbe {
@@ -897,7 +920,7 @@ mod first_use_tests {
             })
             .expect_err("CI must not prompt for or accept first use");
 
-            assert!(format!("{err:#}").contains("CI"), "{err:#}");
+            assert!(format!("{err:#}").contains(expected), "{err:#}");
         }
     }
 

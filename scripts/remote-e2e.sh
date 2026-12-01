@@ -3,8 +3,8 @@ set -euo pipefail
 umask 077
 
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
-BIN="${EPICENTER_BIN:-$ROOT/epicenter-crate/target/release/epicenter}"
-PROJECT_SRC="${EPICENTER_PROJECT:-$ROOT/epicenter-crate}"
+BIN="${EPICENTER_BIN:-$ROOT/target/release/epicenter}"
+PROJECT_SRC="${EPICENTER_PROJECT:-$ROOT}"
 MINIO_IMAGE="${MINIO_IMAGE:-minio/minio:RELEASE.2024-12-18T13-15-44Z}"
 MC_IMAGE="${MC_IMAGE:-minio/mc:RELEASE.2024-11-21T17-21-54Z}"
 export CARGO_HOME="${CARGO_HOME:-/home/runner/.cargo}"
@@ -207,9 +207,6 @@ mc cat pub/epicenter-e2e/deps/index.json > "$WORK/index-seq2.json"
 BODY2="$(body_of "$WORK/index-seq2.json")"
 mc cat "pub/epicenter-e2e/deps/indexes/$BODY2.json" > "$WORK/index-body-2.json"
 
-note "tampering with the current index body"
-printf 'tampered body\n' | mc pipe "pub/epicenter-e2e/deps/indexes/$BODY2.json" >/dev/null
-
 reader_setup() {
   local home=$1 cache=$2 log=$3
   mkdir -p "$home"
@@ -260,6 +257,9 @@ after="$(index_hash)"
 [ "$before" = "$after" ] || fail "the reader publish changed index.json"
 grep -qiE '403|forbidden|access denied' "$WORK/logs/reader-put.log" || fail "the reader publish did not report 403"
 
+note "tampering with the current index body"
+printf 'tampered body\n' | mc pipe "pub/epicenter-e2e/deps/indexes/$BODY2.json" >/dev/null
+
 note "a tampered index body must be rejected"
 reader_setup "$WORK/home-tamper" "$WORK/cache-tamper" "$WORK/logs/reader-tamper-setup.log"
 if reader_fetch "$WORK/home-tamper" "$WORK/logs/reader-tamper.log"; then
@@ -278,6 +278,12 @@ fi
 grep -qiE 'roll|replay|sequence' "$WORK/logs/reader-replay.log" || fail "the replay failure was not reported"
 mc pipe pub/epicenter-e2e/deps/index.json < "$WORK/index-seq2.json" >/dev/null
 
+note "scanning uploaded objects for seed material"
+if ! objects="$(mc find pub/epicenter-e2e/deps --name '*.key' --print)"; then
+  fail "listing uploaded objects failed"
+fi
+[ -z "$objects" ] || fail "a private key file was uploaded"
+
 note "offline: the cached valid index must be reused"
 docker stop epicenter-e2e-minio >/dev/null
 if ! reader_fetch "$WORK/home-reader" "$WORK/logs/reader-offline.log"; then
@@ -294,9 +300,5 @@ fi
 if grep -R -q 'BEGIN .*PRIVATE KEY' "$WORK/logs"; then
   fail "private key material appeared in logs"
 fi
-if mc find pub/epicenter-e2e/deps --name '*.key' --print 2>/dev/null | grep -q .; then
-  fail "a private key file was uploaded"
-fi
-
 echo "OK: TLS MinIO remote e2e passed"
 echo "COVERAGE: publish dry-run no-write; two publishes monotonic sequence; read-only reader import; unpinned reader refused; PUT 403; tampered index body rejected; replayed index rejected; offline cache reuse; seed absent from logs and objects."

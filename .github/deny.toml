@@ -25,6 +25,10 @@ allow = [
   "Zlib",
 ]
 
+[[licenses.exceptions]]
+name = "epicenter-cli"
+allow = ["GPL-3.0-or-later"]
+
 [bans]
 multiple-versions = "warn"
 wildcards = "deny"

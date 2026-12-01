@@ -174,8 +174,9 @@ Straight-to-the-point commands for humans and AI agents:
 ### Shared Compiled Dependencies from CI (remote tier)
 * **You are a developer or agent and want CI's compiled dependencies locally (one-time setup):**
   ```bash
-  epicenter setup --remote-url https://cache.example/deps --remote-tier libraries
-  # first use prints the publisher fingerprint and asks once; teams pass --remote-key-fingerprint
+  epicenter setup --remote-url https://cache.example/deps --remote-tier libraries \
+    --remote-key-fingerprint ed25519:<32 hex from CI or an administrator>
+  # First-use confirmation is only for authenticated s3:// endpoints; HTTPS needs a pin.
   epicenter exec -- cargo build --locked
   ```
 * **You want to skip the remote for one job (debugging, offline work):**
@@ -499,12 +500,13 @@ Onboarding has three modes:
 
 - **First use (solo, private authenticated bucket):**
   ```bash
-  epicenter setup --remote-url s3://bucket/prefix --remote-tier libraries
+  epicenter setup --remote-url s3://bucket/prefix --remote-tier libraries --trust-on-first-use
   ```
-  `setup` fetches the pointer, verifies it with its carried key, prints the fingerprint and short
-  id, and asks once. `--yes` accepts non-interactively, `--trust-on-first-use` states the intent,
-  and `--require-pin` refuses first use. The fingerprint is stored globally; later runs do not
-  prompt.
+  `--trust-on-first-use` asserts that only the intended publisher can write this prefix; the
+  scheme alone cannot prove it. `setup` then fetches the pointer, verifies it with its carried key,
+  prints the fingerprint and short id, and asks once. `--yes` answers non-interactively (both flags
+  are required in CI), and `--require-pin` refuses first use. The fingerprint is stored globally;
+  later runs do not prompt.
 - **Pinned (teams, CI readers, shared/anonymous buckets):**
   ```bash
   epicenter setup --remote-url s3://bucket/prefix \
@@ -526,6 +528,9 @@ role. CI readers on the same runner class as the publisher:
 jobs:
   test:
     runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      id-token: write
     env:
       CARGO_HOME: /home/runner/.cargo
       EPICENTER_REMOTE_URL: s3://${{ vars.S3_BUCKET }}/${{ vars.S3_PREFIX }}
@@ -893,7 +898,7 @@ epicenter store evict --work-dir agent-1 --yes
 | `epicenter setup --linker auto\|system\|lld\|wild\|mold\|gold` | Configure linker flags in global Cargo config |
 | `epicenter setup --memory <SIZE>` | Set RAM budget (e.g. `16GiB`) for `2 GiB/job` concurrency calculation |
 | `epicenter setup --cargo-home PATH\|default` | Set or clear the global absolute `CARGO_HOME` used by `exec` |
-| `epicenter setup --remote-url URL [--remote-key-fingerprint FP \| --remote-key HEX\|FILE \| --publisher-key-file SEED] [--remote-tier libraries\|full]` | Pin a remote endpoint and publisher fingerprint/key in the global `[remote]` table (first use prompts when no pin is given) |
+| `epicenter setup --remote-url URL [--remote-key-fingerprint FP \| --remote-key HEX\|FILE \| --publisher-key-file SEED] [--remote-tier libraries\|full]` | Pin a remote endpoint and publisher fingerprint/key in the global `[remote]` table (first use needs `--trust-on-first-use` on a private `s3://` endpoint) |
 | `epicenter setup --remote-off` | Remove the global `[remote]` policy table |
 | `epicenter store key show` | Derive and print the public key and fingerprint from a seed file, environment or managed state (never the seed) |
 | `epicenter setup --write-profile [--dev-debug full\|line\|none]` | Write recommended profile settings to workspace `Cargo.toml` (with backup) |

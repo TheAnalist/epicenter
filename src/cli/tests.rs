@@ -422,10 +422,27 @@ fn key_show_never_prints_the_seed() -> anyhow::Result<()> {
         info.fingerprint,
         epicenter_cli::settings::remote_key_fingerprint(&info.public_key)?
     );
-    let printed = format!(
-        "public key {}\nfingerprint {}\n",
-        info.public_key, info.fingerprint
-    );
+    let cli = Cli::try_parse_from([
+        "epicenter",
+        "store",
+        "key",
+        "show",
+        "--publisher-key-file",
+        file.to_str().expect("utf-8 path"),
+    ])?;
+    let args = match cli.command {
+        Command::Store {
+            command:
+                StoreCommand::Key {
+                    command: KeyCommand::Show(args),
+                },
+        } => args,
+        _ => panic!("expected store key show"),
+    };
+    let printed =
+        super::store::key_show_text(&args, &epicenter_cli::settings::Settings::default())?;
+    assert!(printed.contains(&info.public_key), "{printed}");
+    assert!(printed.contains(&info.fingerprint), "{printed}");
     assert!(!printed.contains(&seed), "the seed must never be printed");
     Ok(())
 }

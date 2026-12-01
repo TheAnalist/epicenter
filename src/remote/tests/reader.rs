@@ -326,6 +326,7 @@ fn restore_skips_units_imported_under_a_revoked_key() -> Result<()> {
         false,
         crate::settings::LinkPolicy::Copy,
         Some(&pinned),
+        &[],
     )?;
     assert_eq!(first.units_linked, 1);
     assert_eq!(first.units_revoked, 0);
@@ -350,6 +351,7 @@ fn restore_skips_units_imported_under_a_revoked_key() -> Result<()> {
         false,
         crate::settings::LinkPolicy::Copy,
         Some("ed25519:ffffffffffffffff"),
+        &[],
     )?;
     assert_eq!(second.units_linked, 0);
     assert_eq!(second.units_revoked, 1);

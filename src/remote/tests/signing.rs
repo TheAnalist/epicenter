@@ -554,10 +554,23 @@ fn malformed_carried_keys_are_rejected() -> Result<()> {
     let pointer = index.pointer();
 
     let mut not_a_point = pointer.clone();
-    not_a_point.public_key = "ff".repeat(32);
+    // ZIP-215 decoding accepts some non-canonical encodings; search for bytes
+    // that are not a valid curve point at all instead of assuming `ff` is.
+    let bad = (0u8..=255)
+        .find_map(|byte| {
+            let mut bytes = [0u8; 32];
+            bytes[0] = byte;
+            ed25519_dalek::VerifyingKey::from_bytes(&bytes)
+                .is_err()
+                .then_some(bytes)
+        })
+        .expect("some 32-byte string must be an invalid Ed25519 point");
+    not_a_point.public_key = crate::vault::hex_encode(&bad);
+    not_a_point.key_id = settings::remote_key_id(&not_a_point.public_key)?;
+    let err = not_a_point.validate_shape().unwrap_err();
     assert!(
-        not_a_point.validate_shape().is_err(),
-        "a non-canonical Ed25519 point must be rejected"
+        format!("{err:#}").contains("decompress"),
+        "an undecodable Ed25519 point must be rejected: {err:#}"
     );
 
     let mut uppercase = pointer.clone();

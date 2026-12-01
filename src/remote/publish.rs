@@ -38,6 +38,27 @@ pub(crate) fn env_lock() -> std::sync::MutexGuard<'static, ()> {
     ENV_LOCK.lock().unwrap_or_else(|err| err.into_inner())
 }
 
+#[cfg(test)]
+thread_local! {
+    static TEST_ENV: std::cell::RefCell<
+        Option<std::collections::HashMap<String, std::ffi::OsString>>,
+    > = const { std::cell::RefCell::new(None) };
+}
+
+fn env_os(name: &str) -> Option<std::ffi::OsString> {
+    #[cfg(test)]
+    if let Some(value) =
+        TEST_ENV.with(|env| env.borrow().as_ref().and_then(|env| env.get(name).cloned()))
+    {
+        return Some(value);
+    }
+    #[cfg(test)]
+    if TEST_ENV.with(|env| env.borrow().is_some()) {
+        return None;
+    }
+    std::env::var_os(name)
+}
+
 /// Everything one publish invocation needs. Paths are borrowed so the CLI can
 /// keep its argument struct small.
 pub struct PublishRequest<'a> {
@@ -179,6 +200,7 @@ pub fn publish(request: &PublishRequest<'_>) -> Result<PublishOutcome> {
         out_dir.display(),
         request.store_root.display()
     );
+    reject_seed_inside_staging(request.publisher_key_file, &out_real)?;
 
     let _publish_lock = crate::util::FileLock::acquire(&out_dir.join(".publish.lock"))?;
     let current = match request.current {
@@ -262,8 +284,9 @@ pub fn publish(request: &PublishRequest<'_>) -> Result<PublishOutcome> {
             );
             if request.rotate_key {
                 ensure!(
-                    request.expect_fingerprint.is_none(),
-                    "`--rotate-key` and `--expect-fingerprint` are mutually exclusive"
+                    request.expect_key_id.is_none() && request.expect_fingerprint.is_none(),
+                    "`--rotate-key` cannot be combined with --expect-key-id or \
+                     --expect-fingerprint; pin the new key after rotation"
                 );
             }
             let expected = request
@@ -428,7 +451,7 @@ fn publisher_state_dir(explicit: Option<&Path>) -> Result<PathBuf> {
     if let Some(path) = explicit {
         return Ok(path.to_path_buf());
     }
-    if let Some(path) = std::env::var_os("EPICENTER_PUBLISHER_STATE")
+    if let Some(path) = env_os("EPICENTER_PUBLISHER_STATE")
         && !path.is_empty()
     {
         return Ok(PathBuf::from(path));
@@ -451,20 +474,42 @@ fn external_key_source(explicit: Option<&Path>) -> Result<Option<ExternalKey>> {
             source: "file",
         }));
     }
-    if let Some(path) = std::env::var_os(ENV_KEY_FILE).filter(|value| !value.is_empty()) {
+    if let Some(path) = env_os(ENV_KEY_FILE).filter(|value| !value.is_empty()) {
         let path = PathBuf::from(path);
         return Ok(Some(ExternalKey {
             key: seed_from_file(&path, ENV_KEY_FILE)?,
             source: "environment-file",
         }));
     }
-    if let Some(value) = std::env::var_os(ENV_KEY).filter(|value| !value.is_empty()) {
+    if let Some(value) = env_os(ENV_KEY).filter(|value| !value.is_empty()) {
         return Ok(Some(ExternalKey {
             key: parse_seed(&value.to_string_lossy(), ENV_KEY)?,
             source: "environment",
         }));
     }
     Ok(None)
+}
+
+/// Staging replaces `publisher.json`; a seed file living there would be
+/// overwritten by the public report, so refuse it before writing anything.
+fn reject_seed_inside_staging(explicit: Option<&Path>, out_real: &Path) -> Result<()> {
+    let seed = explicit.map(PathBuf::from).or_else(|| {
+        env_os(ENV_KEY_FILE)
+            .filter(|value| !value.is_empty())
+            .map(PathBuf::from)
+    });
+    let Some(seed) = seed else {
+        return Ok(());
+    };
+    let resolved = fs::canonicalize(&seed).unwrap_or_else(|_| seed.clone());
+    ensure!(
+        !resolved.starts_with(out_real),
+        "the publisher seed file {} is inside the staging directory {}; move it outside \
+         before publishing",
+        seed.display(),
+        out_real.display()
+    );
+    Ok(())
 }
 
 fn seed_from_file(path: &Path, source: &str) -> Result<SigningKey> {
@@ -496,7 +541,7 @@ fn parse_seed(text: &str, source: &str) -> Result<SigningKey> {
 /// `CI` or `GITHUB_ACTIONS`, matching the CI preset's truthiness.
 fn ci_environment() -> bool {
     ["CI", "GITHUB_ACTIONS"].iter().any(|name| {
-        std::env::var_os(name).is_some_and(|value| {
+        env_os(name).is_some_and(|value| {
             let value = value.to_string_lossy().to_ascii_lowercase();
             !matches!(value.as_str(), "" | "0" | "false" | "no")
         })
@@ -1527,49 +1572,37 @@ fn verify_object(path: &Path, size: u64, hash: &str) -> Result<()> {
 mod tests {
     use super::*;
     use crate::fingerprint::UnitLayout;
-    use std::ffi::OsString;
     use std::fs;
     use std::sync::MutexGuard;
 
-    const PUBLISH_ENV: [&str; 4] = [ENV_KEY, ENV_KEY_FILE, "CI", "GITHUB_ACTIONS"];
-
     struct EnvGuard {
         _lock: MutexGuard<'static, ()>,
-        saved: Vec<(&'static str, Option<OsString>)>,
+        previous: Option<std::collections::HashMap<String, std::ffi::OsString>>,
     }
 
     impl EnvGuard {
         fn new() -> Self {
             let lock = env_lock();
-            let saved = PUBLISH_ENV
-                .iter()
-                .map(|name| (*name, std::env::var_os(name)))
-                .collect();
-            for name in PUBLISH_ENV {
-                // SAFETY: the lock serializes every test that observes these
-                // variables, and Drop restores the previous values.
-                unsafe { std::env::remove_var(name) };
+            // Isolate this thread from the shell and from other tests.
+            let previous = TEST_ENV.with(|env| env.replace(Some(std::collections::HashMap::new())));
+            Self {
+                _lock: lock,
+                previous,
             }
-            Self { _lock: lock, saved }
         }
 
         fn set(&self, name: &str, value: &str) {
-            // SAFETY: see `new`; only the lock holder mutates the environment.
-            unsafe { std::env::set_var(name, value) };
+            TEST_ENV.with(|env| {
+                if let Some(env) = env.borrow_mut().as_mut() {
+                    env.insert(name.to_string(), value.into());
+                }
+            });
         }
     }
 
     impl Drop for EnvGuard {
         fn drop(&mut self) {
-            for (name, value) in &self.saved {
-                // SAFETY: the lock is still held while previous values return.
-                unsafe {
-                    match value {
-                        Some(value) => std::env::set_var(name, value),
-                        None => std::env::remove_var(name),
-                    }
-                }
-            }
+            TEST_ENV.with(|env| *env.borrow_mut() = self.previous.take());
         }
     }
 
@@ -2836,6 +2869,7 @@ mod tests {
 
     #[test]
     fn key_info_resolves_external_and_managed_sources() -> Result<()> {
+        let guard = EnvGuard::new();
         let temp = tempfile::tempdir()?;
         let publisher_state = temp.path().join("publisher");
         let managed = resolve_identity(&publisher_state, "s3://bucket/prefix", None, None, false)?;
@@ -2844,7 +2878,6 @@ mod tests {
         assert_eq!(info.public_key, managed.public_key);
         assert_eq!(info.key_source, "managed");
 
-        let guard = EnvGuard::new();
         guard.set(ENV_KEY, &crate::vault::hex_encode(&[11u8; 32]));
         let external =
             publisher_key_info(None, None, Some(&publisher_state))?.expect("the environment seed");

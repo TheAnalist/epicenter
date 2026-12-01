@@ -254,15 +254,29 @@ fn replay_state_identity_is_the_full_key_not_the_display_id() -> Result<()> {
     record_state(dir.path(), &remote, &index, now)?;
     assert_eq!(load_state(dir.path(), &remote)?.expect("state").sequence, 5);
 
-    // A record left at the superseded display-id path is never read.
+    // A record at the pre-upgrade display-id path is still read, so an
+    // upgrade cannot accept an older sequence the previous binary rejected.
     let state_dir = dir.path().join(STATE_DIR);
     fs::rename(
         state_dir.join(format!("{full}.json")),
         state_dir.join(format!("{display}.json")),
     )?;
+    assert_eq!(
+        load_state(dir.path(), &remote)?
+            .expect("the legacy watermark must survive the upgrade")
+            .sequence,
+        5
+    );
+    let newer = make_index(
+        body_for(&key, now, 6, RemoteTier::Libraries, Vec::new()),
+        &key,
+        now,
+    )?;
+    record_state(dir.path(), &remote, &newer, now)?;
+    assert_eq!(load_state(dir.path(), &remote)?.expect("state").sequence, 6);
     assert!(
-        load_state(dir.path(), &remote)?.is_none(),
-        "display-id records are superseded by the full-key identity"
+        state_dir.join(format!("{full}.json")).is_file(),
+        "the next accepted pointer is written under the full-key identity"
     );
     Ok(())
 }
@@ -305,5 +319,31 @@ fn rotation_does_not_inherit_replay_state() -> Result<()> {
             .sequence,
         50
     );
+    Ok(())
+}
+
+#[test]
+fn fingerprint_only_status_reads_the_local_watermark() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let now = now_secs();
+    let key = signing_key(51);
+    let public = public_key(&key);
+    let mut remote = remote_policy(&public);
+    let index = make_index(
+        body_for(&key, now, 12, RemoteTier::Libraries, Vec::new()),
+        &key,
+        now,
+    )?;
+    record_state(dir.path(), &remote, &index, now)?;
+
+    let fingerprint = publisher_fingerprint(&public)?;
+    remote.publisher_key = None;
+    remote.key_id = None;
+    remote.publisher_key_fingerprint = Some(fingerprint.clone());
+    remote.publisher_key_fingerprints = vec![fingerprint];
+    let status = state::status_fingerprint_at(dir.path(), &remote)?
+        .expect("the cached watermark is visible through a fingerprint pin");
+    assert_eq!(status.sequence, 12);
+    assert_eq!(status.key_id, crate::settings::remote_key_id(&public)?);
     Ok(())
 }

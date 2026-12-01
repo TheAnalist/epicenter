@@ -364,7 +364,11 @@ pub fn missing_import_units(
         .units
         .iter()
         .filter(|entry| match (&entry.origin, origin) {
-            (Some(existing), Some(incoming)) => existing.key_id == incoming.key_id,
+            (Some(existing), Some(incoming)) => {
+                existing.key_id == incoming.key_id
+                    && (incoming.fingerprint.is_none()
+                        || existing.fingerprint == incoming.fingerprint)
+            }
             // Local harvest has no origin; the local unit is authoritative.
             (None, _) | (_, None) => true,
         })
@@ -551,10 +555,11 @@ mod tests {
         UnitOrigin {
             endpoint: "https://cache.example/root".into(),
             key_id: key_id.into(),
+            fingerprint: None,
         }
     }
 
-    fn raw_unit(
+    pub(super) fn raw_unit(
         name: &str,
         memo: &str,
         dest: &str,
@@ -913,6 +918,68 @@ mod tests {
         assert!(
             missing_import_units(store.path(), "generation", &[unit], Some(&old))?.is_empty(),
             "the same publisher already supplied this unit"
+        );
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod fingerprint_provenance_tests {
+    use super::tests::raw_unit;
+    use super::*;
+
+    #[test]
+    fn missing_fingerprint_provenance_is_reimported() -> Result<()> {
+        let store = tempfile::tempdir()?;
+        let source = tempfile::tempdir()?;
+        let old = UnitOrigin {
+            endpoint: "https://cache.example/root".into(),
+            key_id: "ed25519:0123456789abcdef".into(),
+            fingerprint: None,
+        };
+        let unit = raw_unit(
+            "demo-0000000000000001",
+            "lib-demo",
+            "deps/libdemo",
+            b"demo",
+            source.path(),
+        )?;
+        import_units(store.path(), "generation", "test", &[unit], Some(&old))?;
+
+        let new = UnitOrigin {
+            fingerprint: Some("ed25519:00112233445566778899aabbccddeeff".into()),
+            ..old
+        };
+        let unit = raw_unit(
+            "demo-0000000000000001",
+            "lib-demo",
+            "deps/libdemo",
+            b"demo",
+            source.path(),
+        )?;
+        assert_eq!(
+            missing_import_units(store.path(), "generation", &[unit], Some(&new))?,
+            vec![0],
+            "a fingerprint pin re-imports a unit without fingerprint provenance"
+        );
+        let unit = raw_unit(
+            "demo-0000000000000001",
+            "lib-demo",
+            "deps/libdemo",
+            b"demo",
+            source.path(),
+        )?;
+        import_units(store.path(), "generation", "test", &[unit], Some(&new))?;
+        let unit = raw_unit(
+            "demo-0000000000000001",
+            "lib-demo",
+            "deps/libdemo",
+            b"demo",
+            source.path(),
+        )?;
+        assert!(
+            missing_import_units(store.path(), "generation", &[unit], Some(&new))?.is_empty(),
+            "the refreshed origin proves the fingerprint"
         );
         Ok(())
     }

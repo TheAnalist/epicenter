@@ -9,41 +9,42 @@ use super::label;
 /// Print the publisher public key and fingerprint derived from the first
 /// available seed source. The seed itself is never read back out or printed.
 pub(super) fn cmd_key_show(args: &KeyShowArgs, settings: &settings::Settings) -> Result<()> {
+    print!("{}", key_show_text(args, settings)?);
+    Ok(())
+}
+
+/// The exact body `store key show` prints; kept separate so a test can assert
+/// the rendered output never contains the seed.
+pub(super) fn key_show_text(args: &KeyShowArgs, settings: &settings::Settings) -> Result<String> {
     let (public_key, fingerprint) =
         match remote::external_publisher_key(args.publisher_key_file.as_deref())? {
             Some(info) => (info.public_key, info.fingerprint),
             None => managed_key_info(args, settings)?,
         };
-    println!("  {} {}", label("public key"), public_key);
-    println!("  {} {}", label("fingerprint"), fingerprint);
-    Ok(())
+    Ok(format!(
+        "  {} {}\n  {} {}\n",
+        label("public key"),
+        public_key,
+        label("fingerprint"),
+        fingerprint
+    ))
 }
 
-/// Managed state is keyed by endpoint, so identify the active key through the
-/// published pointer's key id and read only its public half.
+/// Managed state is keyed by endpoint; read the active public half directly.
+/// A missing pointer is not an error: the operator may inspect a fresh state.
 fn managed_key_info(args: &KeyShowArgs, settings: &settings::Settings) -> Result<(String, String)> {
     let policy = settings.remote()?;
-    let url = policy.url.as_deref().map(str::to_string).ok_or_else(|| {
+    let url = policy.url.as_deref().ok_or_else(|| {
         anyhow::anyhow!("no remote endpoint configured for managed publisher state")
     })?;
-    let source = remote::source_for(&policy)?;
-    let fetched = source
-        .fetch_pointer_optional()?
-        .ok_or_else(|| anyhow::anyhow!("no published index; managed publisher state has no key"))?;
-    let pointer: remote::IndexPointer = serde_json::from_slice(&fetched.bytes)
-        .map_err(|err| anyhow::anyhow!("parsing the remote index pointer: {err}"))?;
-    pointer.verify_self_signature()?;
-    let public_key =
-        remote::publisher_public_key(&url, args.publisher_state.as_deref(), &pointer.key_id)?
-            .ok_or_else(|| {
-                anyhow::anyhow!(
-                    "managed publisher state has no key for {}; mount the state directory or use \
-             --publisher-key-file",
-                    pointer.key_id
-                )
-            })?;
-    let fingerprint = remote::publisher_fingerprint(&public_key)?;
-    Ok((public_key, fingerprint))
+    let info = remote::publisher_key_info(None, Some(url), args.publisher_state.as_deref())?
+        .ok_or_else(|| {
+            anyhow::anyhow!(
+                "managed publisher state has no key; mount the state directory or use \
+                 --publisher-key-file"
+            )
+        })?;
+    Ok((info.public_key, info.fingerprint))
 }
 
 pub(super) fn cmd_evict(args: &EvictArgs) -> Result<()> {

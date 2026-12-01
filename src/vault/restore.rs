@@ -485,6 +485,7 @@ pub fn restore(
         dry_run,
         LinkPolicy::Auto,
         None,
+        &[],
     )
 }
 
@@ -507,15 +508,18 @@ pub fn restore_policy(
         dry_run,
         link,
         None,
+        &[],
     )
 }
 
 /// Restore for a specific toolchain/layout (`exec` with a `+toolchain` or a
 /// new-layout child). `layout` skips units stored in the other build-dir
 /// layout; `profile` skips units stored for another Cargo profile; the plain
-/// [`restore`] accepts every stored unit. `pinned_key_id` is the currently
-/// configured remote publisher key: a unit imported under another key is
-/// skipped, so revoking a key also revokes the bytes it supplied.
+/// [`restore`] accepts every stored unit. `pinned_key_id` and
+/// `pinned_fingerprints` are the currently configured remote trust anchors: a
+/// unit imported under another key or fingerprint is skipped, so revoking a
+/// pin also revokes the bytes it supplied. A fingerprint pin cannot trust an
+/// entry that predates fingerprint provenance.
 pub fn restore_with(
     view_root: &Path,
     store_root: &Path,
@@ -527,6 +531,7 @@ pub fn restore_with(
     dry_run: bool,
     link: LinkPolicy,
     pinned_key_id: Option<&str>,
+    pinned_fingerprints: &[String],
 ) -> Result<RestoreReport> {
     let parity = parity_key_of(selector)?;
     let mut report = RestoreReport {
@@ -574,10 +579,22 @@ pub fn restore_with(
     let mut revoked: Vec<&UnitEntry> = Vec::new();
     let mut eligible: Vec<(usize, &UnitEntry)> = Vec::new();
     for (at, entry) in manifest.units.iter().enumerate() {
-        if let Some(pin) = pinned_key_id
-            && let Some(origin) = &entry.origin
-            && origin.key_id != pin
-        {
+        let key_revoked = pinned_key_id.is_some_and(|pin| {
+            entry
+                .origin
+                .as_ref()
+                .is_some_and(|origin| origin.key_id != pin)
+        });
+        // A full-key pin is the stronger anchor; a redundant fingerprint
+        // entry must not revoke units that predate fingerprint provenance.
+        let fingerprint_revoked = pinned_key_id.is_none()
+            && !pinned_fingerprints.is_empty()
+            && entry.origin.as_ref().is_some_and(|origin| {
+                origin.fingerprint.as_deref().is_none_or(|fingerprint| {
+                    !pinned_fingerprints.iter().any(|pin| pin == fingerprint)
+                })
+            });
+        if key_revoked || fingerprint_revoked {
             report.units_revoked += 1;
             revoked.push(entry);
             continue;

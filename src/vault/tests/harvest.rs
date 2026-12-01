@@ -441,6 +441,7 @@ fn harvest_and_restore_new_layout_units() -> Result<()> {
         false,
         LinkPolicy::Copy,
         None,
+        &[],
     )?;
     assert_eq!(restored.errors, 0);
     let root = view.path().join("debug/build/anyhow/9709d57b46b8d526");

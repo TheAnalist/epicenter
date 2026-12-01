@@ -65,6 +65,7 @@ pub use sink::{ObjectMeta, Precondition, PutOutcome, PutStatus, RemoteSink};
 pub use source::{DirSource, source_for};
 pub use state::{
     IndexStatus, RemoteState, clear_state, load_state, record_state, state_path, status,
+    status_fingerprint,
 };
 pub use transport::{
     CredentialSource, Credentials, Endpoint, FetchedPointer, HttpsEndpoint, HttpsSource,

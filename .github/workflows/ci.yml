@@ -36,14 +36,14 @@ jobs:
         with:
           toolchain: 1.91.0
           components: rustfmt
-      - uses: Swatinem/rust-cache@2201cc584a476d1b508be977bbe4b7d1c7a52e9c # v2.9.3
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
-          workspaces: epicenter-crate
+          workspaces: .
           cache-targets: false
           cache-on-failure: false
       - name: Format
-        run: cargo fmt --manifest-path epicenter-crate/Cargo.toml --all -- --check
+        run: cargo fmt --manifest-path Cargo.toml --all -- --check
       - name: Test
-        run: cargo test --manifest-path epicenter-crate/Cargo.toml --all-targets --locked
+        run: cargo test --manifest-path Cargo.toml --all-targets --locked
       - name: Release build
-        run: cargo build --manifest-path epicenter-crate/Cargo.toml --release --locked
+        run: cargo build --manifest-path Cargo.toml --release --locked

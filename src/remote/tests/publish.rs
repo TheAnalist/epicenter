@@ -796,3 +796,63 @@ fn seed_material_never_appears_in_errors_or_outcomes() -> Result<()> {
     assert!(!outcome.public_key.contains(&seed_hex));
     Ok(())
 }
+
+#[test]
+fn a_seed_file_inside_staging_is_refused() -> Result<()> {
+    let temp = tempfile::tempdir()?;
+    let (store, lock_path) = store_fixture(temp.path())?;
+    let out = temp.path().join("out");
+    fs::create_dir_all(&out)?;
+    let seed = seed_file(&out, "seed", 7)?;
+    let err = match publish(&publish_request(
+        &store,
+        temp.path(),
+        &out,
+        &temp.path().join("publisher"),
+        &lock_path,
+        Some(&seed),
+    )) {
+        Ok(_) => panic!("a seed inside the staging directory must be refused"),
+        Err(err) => err,
+    };
+    assert!(format!("{err:#}").contains("staging directory"), "{err:#}");
+    assert!(!out.join(super::super::INDEX_FILE).exists());
+    Ok(())
+}
+
+#[test]
+fn managed_rotation_rejects_an_expectation_before_staging() -> Result<()> {
+    let temp = tempfile::tempdir()?;
+    let (store, lock_path) = store_fixture(temp.path())?;
+    let publisher_state = temp.path().join("publisher");
+    let out = temp.path().join("out");
+    let mut request = publish_request(
+        &store,
+        temp.path(),
+        &out,
+        &publisher_state,
+        &lock_path,
+        None,
+    );
+    request.rotate_key = true;
+    let expected = publisher_fingerprint(&public_key(&signing_key(7)))?;
+    request.expect_fingerprint = Some(&expected);
+    let err = match publish(&request) {
+        Ok(_) => panic!("a staged rotation with a pin must be refused"),
+        Err(err) => err,
+    };
+    assert!(format!("{err:#}").contains("cannot be combined"), "{err:#}");
+    let keys = fs::read_dir(&publisher_state)
+        .map(|entries| {
+            entries
+                .flatten()
+                .filter(|entry| entry.file_name().to_string_lossy().contains(".key"))
+                .count()
+        })
+        .unwrap_or(0);
+    assert_eq!(
+        keys, 0,
+        "no candidate is written before the flags are validated"
+    );
+    Ok(())
+}

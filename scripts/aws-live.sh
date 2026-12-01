@@ -3,8 +3,8 @@ set -euo pipefail
 umask 077
 
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
-BIN="${EPICENTER_BIN:-$ROOT/epicenter-crate/target/release/epicenter}"
-PROJECT_SRC="${EPICENTER_PROJECT:-$ROOT/epicenter-crate}"
+BIN="${EPICENTER_BIN:-$ROOT/target/release/epicenter}"
+PROJECT_SRC="${EPICENTER_PROJECT:-$ROOT}"
 export CARGO_HOME="${CARGO_HOME:-/home/runner/.cargo}"
 mkdir -p "$CARGO_HOME"
 
@@ -57,6 +57,11 @@ case "$MODE" in
     RUN_ID="${GITHUB_RUN_ID:-$(date +%s)}"
     PREFIX="${BASE:+$BASE/}live-$RUN_ID"
 
+    # Cleanup runs after this script, including when a later publish fails.
+    if [ -n "${GITHUB_OUTPUT:-}" ]; then
+      echo "prefix=$PREFIX" >> "$GITHUB_OUTPUT"
+    fi
+
     copy_project "$WORK/project"
     mkdir -p "$WORK/home-publisher"
 
@@ -98,10 +103,7 @@ case "$MODE" in
     fi
 
     if [ -n "${GITHUB_OUTPUT:-}" ]; then
-      {
-        echo "prefix=$PREFIX"
-        echo "public_key=$PUBKEY"
-      } >> "$GITHUB_OUTPUT"
+      echo "public_key=$PUBKEY" >> "$GITHUB_OUTPUT"
     fi
     echo "published sequence $SEQ2 under s3://$S3_BUCKET/$PREFIX"
     ;;

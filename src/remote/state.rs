@@ -123,6 +123,15 @@ fn state_file_at(root: &Path, url: &str, public_key: &str) -> Result<PathBuf> {
         .join(format!("{}.json", state_id(url, public_key)?)))
 }
 
+/// Pre-full-key replay path, keyed by the endpoint and 16-hex display id. It
+/// is read once so an upgrade keeps the watermark the previous binary wrote.
+fn legacy_state_file_at(root: &Path, url: &str, key_id: &str) -> PathBuf {
+    root.join(super::STATE_DIR).join(format!(
+        "{}.json",
+        sha256_hex(format!("{url}\0{key_id}").as_bytes())
+    ))
+}
+
 /// Reject a rollback or same-sequence equivocation before downloading a body.
 pub(crate) fn check_pointer_at(
     root: &Path,
@@ -145,9 +154,17 @@ pub(crate) fn load_state_at(
     url: &str,
     public_key: &str,
 ) -> Result<Option<RemoteState>> {
-    let path = state_file_at(root, url, public_key)?;
+    let mut path = state_file_at(root, url, public_key)?;
     if crate::util::probe_file(&path, "remote state")?.is_none() {
-        return Ok(None);
+        // A previous version keyed the same record by display id. Reading it
+        // keeps rollback protection across an upgrade; the next accepted
+        // pointer is written under the full-key path.
+        let key_id = crate::settings::remote_key_id(public_key)?;
+        let legacy = legacy_state_file_at(root, url, &key_id);
+        if crate::util::probe_file(&legacy, "remote state")?.is_none() {
+            return Ok(None);
+        }
+        path = legacy;
     }
     let bytes = read_capped(&path, MAX_STATE_BYTES, "remote state")?;
     let state: RemoteState =
@@ -316,6 +333,60 @@ pub fn status(remote: &RemotePolicy) -> Result<Option<IndexStatus>> {
     status_at(&crate::paths::state_dir()?, url, key)
 }
 
+/// Status for a fingerprint-only pin: the watermark is keyed by the full key,
+/// which the pin does not reveal until a fetch. Scan the trusted local state
+/// for a record whose display id matches the fingerprint digest.
+pub fn status_fingerprint(remote: &RemotePolicy) -> Result<Option<IndexStatus>> {
+    status_fingerprint_at(&crate::paths::state_dir()?, remote)
+}
+
+pub(crate) fn status_fingerprint_at(
+    root: &Path,
+    remote: &RemotePolicy,
+) -> Result<Option<IndexStatus>> {
+    let url = remote.url.as_deref().context("remote has no endpoint")?;
+    let mut key_ids = std::collections::HashSet::new();
+    for raw in &remote.publisher_key_fingerprints {
+        let fingerprint = super::normalize_publisher_fingerprint(raw)?;
+        let hex = fingerprint.strip_prefix("ed25519:").unwrap_or(&fingerprint);
+        key_ids.insert(format!("ed25519:{}", &hex[..16]));
+    }
+    if key_ids.is_empty() {
+        return Ok(None);
+    }
+    let dir = root.join(super::STATE_DIR);
+    let Ok(entries) = std::fs::read_dir(&dir) else {
+        return Ok(None);
+    };
+    for entry in entries.flatten() {
+        let path = entry.path();
+        if path.extension().is_none_or(|extension| extension != "json") {
+            continue;
+        }
+        let Ok(bytes) = read_capped(&path, MAX_STATE_BYTES, "remote state") else {
+            continue;
+        };
+        let Ok(state) = serde_json::from_slice::<RemoteState>(&bytes) else {
+            continue;
+        };
+        if state.endpoint != url || !key_ids.contains(&state.key_id) {
+            continue;
+        }
+        let local = super::LocalEnvironment::gather()?;
+        return Ok(Some(IndexStatus {
+            endpoint: state.endpoint,
+            key_id: state.key_id,
+            sequence: state.sequence,
+            body_sha256: state.body_sha256,
+            expires: state.expires,
+            fetched_at: state.fetched_at,
+            mismatches: state.compatibility.compare_local(&local),
+            publisher: state.publisher,
+        }));
+    }
+    Ok(None)
+}
+
 pub(crate) fn status_at(root: &Path, url: &str, public_key: &str) -> Result<Option<IndexStatus>> {
     let Some(state) = load_state_at(root, url, public_key)? else {
         return Ok(None);
@@ -345,9 +416,15 @@ pub(crate) fn clear_state_at(root: &Path, url: &str, public_key: &str) -> Result
     // Serialize with record_state_at: a clear racing a record must not leave
     // the state half-removed/half-recreated.
     let _state_lock = crate::util::FileLock::acquire(&path.with_extension("json.lock"))?;
-    match std::fs::remove_file(&path) {
-        Ok(()) => Ok(()),
-        Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(()),
-        Err(err) => Err(err).with_context(|| format!("removing {}", path.display())),
+    let legacy = legacy_state_file_at(root, url, &crate::settings::remote_key_id(public_key)?);
+    for candidate in [&path, &legacy] {
+        match std::fs::remove_file(candidate) {
+            Ok(()) => {}
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+            Err(err) => {
+                return Err(err).with_context(|| format!("removing {}", candidate.display()));
+            }
+        }
     }
+    Ok(())
 }

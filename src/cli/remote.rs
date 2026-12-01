@@ -46,21 +46,32 @@ pub(super) fn cmd_publish(args: &PublishArgs, settings: &settings::Settings) -> 
     let client = std::sync::Arc::new(remote::S3Client::new(&transport)?);
     let source = remote::S3Source::from_client(client.clone());
     let sink = remote::S3Sink::from_client(client);
-    let pinned_fingerprint = policy.publisher_key_fingerprint.as_deref().or_else(|| {
-        policy
-            .publisher_key_fingerprints
-            .first()
-            .map(String::as_str)
-    });
     // The publisher state loaded by `remote::publish` is the only authority on
     // whether a missing pointer is a rollback. A bare `publisher.json` is the
     // residue of an upload interrupted before the pointer committed, so it
     // must not refuse a retry on its own.
+    //
+    // An explicit `--previous-fingerprint` authenticates the old index for a
+    // rotation; an explicit `--expect-key-id` stays strict. With no explicit
+    // anchor, the configured pin or the seed-derived public key verifies it.
+    let seed_key = if args.previous_fingerprint.is_none()
+        && args.expect_key_id.is_none()
+        && policy.publisher_key.is_none()
+        && policy.publisher_key_fingerprints.is_empty()
+    {
+        remote::external_publisher_key(args.publisher_key_file.as_deref())?
+            .map(|info| info.public_key)
+    } else {
+        None
+    };
     let current = fetch_remote_pointer(
         &source,
-        args.expect_key_id.as_deref(),
+        args.previous_fingerprint
+            .as_deref()
+            .or(args.expect_key_id.as_deref()),
         policy.publisher_key.as_deref(),
-        pinned_fingerprint,
+        &policy.publisher_key_fingerprints,
+        seed_key.as_deref(),
         &url,
         args.publisher_state.as_deref(),
     )?;
@@ -242,7 +253,8 @@ fn fetch_remote_pointer(
     source: &dyn remote::RemoteSource,
     expected: Option<&str>,
     pinned_key: Option<&str>,
-    pinned_fingerprint: Option<&str>,
+    pinned_fingerprints: &[String],
+    seed_key: Option<&str>,
     url: &str,
     publisher_state: Option<&std::path::Path>,
 ) -> Result<Option<remote::RemotePointer>> {
@@ -289,8 +301,37 @@ fn fetch_remote_pointer(
             }
         };
         pointer.verify_signature(&verify_key)?;
-    } else if let Some(pinned_fingerprint) = pinned_fingerprint {
-        pointer.verify_fingerprint_signature(pinned_fingerprint)?;
+    } else if !pinned_fingerprints.is_empty() {
+        let actual = if pointer.public_key.is_empty() {
+            None
+        } else {
+            Some(remote::publisher_fingerprint(&pointer.public_key)?)
+        };
+        if let Some(pin) = actual.as_deref().and_then(|actual| {
+            pinned_fingerprints
+                .iter()
+                .find(|pin| pin.as_str() == actual)
+        }) {
+            pointer.verify_fingerprint_signature(pin)?;
+        } else if let Some(local) =
+            remote::staged_rotation_public_key(url, publisher_state, &pointer.key_id)?
+        {
+            // A managed rotation committed this pointer before promoting its
+            // staged key. The candidate is trusted local state, so accept it
+            // and let `remote::publish` finish the split.
+            pointer.verify_signature(&local)?;
+        } else if let Some(actual) = actual {
+            anyhow::bail!(
+                "remote publisher fingerprint {actual} is not pinned; refusing the bucket's key"
+            );
+        } else {
+            anyhow::bail!(
+                "remote index does not carry its publisher public key; republish with a \
+                 public key or pin the full 64-hex key"
+            );
+        }
+    } else if let Some(seed_key) = seed_key {
+        pointer.verify_signature(seed_key)?;
     } else {
         let key = remote::publisher_public_key(url, publisher_state, &pointer.key_id)?.context(
             "a remote index exists; verifying it needs the full publisher public key \
@@ -575,6 +616,10 @@ pub(super) fn cmd_restore(
             }
         }
     }
+    let pinned_key_id = remote.and_then(|policy| policy.key_id.as_deref());
+    let pinned_fingerprints = remote
+        .map(|policy| policy.publisher_key_fingerprints.as_slice())
+        .unwrap_or(&[]);
     let mut report = vault::restore_with(
         &view,
         &store,
@@ -585,7 +630,8 @@ pub(super) fn cmd_restore(
         None,
         dry_run,
         link,
-        remote.and_then(|policy| policy.key_id.as_deref()),
+        pinned_key_id,
+        pinned_fingerprints,
     )?;
     if let Some(cache_store) = remote_fetch
         .as_ref()
@@ -601,7 +647,8 @@ pub(super) fn cmd_restore(
             None,
             dry_run,
             link,
-            remote.and_then(|policy| policy.key_id.as_deref()),
+            pinned_key_id,
+            pinned_fingerprints,
         )?;
         report.merge_secondary(overlay);
         report.note = None;
@@ -667,6 +714,10 @@ mod tests {
     use super::*;
     use std::path::Path;
 
+    fn hex(bytes: &[u8]) -> String {
+        bytes.iter().map(|byte| format!("{byte:02x}")).collect()
+    }
+
     struct EmptySource;
 
     impl remote::RemoteSource for EmptySource {
@@ -690,6 +741,96 @@ mod tests {
         ) -> Result<()> {
             unreachable!("the publisher never fetches blobs here")
         }
+    }
+
+    struct StaticSource(Vec<u8>);
+
+    impl remote::RemoteSource for StaticSource {
+        fn fetch_pointer(&self) -> Result<Vec<u8>> {
+            Ok(self.0.clone())
+        }
+
+        fn fetch_pointer_optional(&self) -> Result<Option<remote::FetchedPointer>> {
+            Ok(Some(remote::FetchedPointer {
+                bytes: self.0.clone(),
+                etag: None,
+            }))
+        }
+
+        fn fetch_body(&self, _sha256: &str, _max_bytes: u64) -> Result<Vec<u8>> {
+            unreachable!("the publisher never fetches an index body here")
+        }
+
+        fn fetch_blob(
+            &self,
+            _sha256: &str,
+            _max_bytes: u64,
+            _out: &mut dyn std::io::Write,
+        ) -> Result<()> {
+            unreachable!("the publisher never fetches blobs here")
+        }
+    }
+
+    #[test]
+    fn preflight_checks_every_configured_fingerprint_and_the_seed_key() -> Result<()> {
+        let key = ed25519_dalek::SigningKey::from_bytes(&[7u8; 32]);
+        let public = hex(&key.verifying_key().to_bytes());
+        let fingerprint = remote::publisher_fingerprint(&public)?;
+        let now = util::now_secs();
+        let mut pointer = remote::IndexPointer {
+            schema: remote::SCHEMA_VERSION,
+            key_id: settings::remote_key_id(&public)?,
+            public_key: public.clone(),
+            sequence: 1,
+            created: now,
+            expires: now + 3_600,
+            body_sha256: "00".repeat(32),
+            body_size: 1,
+            signature: String::new(),
+        };
+        pointer.sign(&key)?;
+        let source = StaticSource(serde_json::to_vec(&pointer)?);
+        let url = "s3://bucket/prefix";
+
+        // A list-only policy accepts the key that signed the pointer.
+        let found = fetch_remote_pointer(
+            &source,
+            None,
+            None,
+            std::slice::from_ref(&fingerprint),
+            None,
+            url,
+            None,
+        )?
+        .expect("the pointer is present");
+        assert_eq!(found.pointer.key_id, pointer.key_id);
+
+        // The seed-derived key verifies a routine publish without a pin.
+        assert!(
+            fetch_remote_pointer(&source, None, None, &[], Some(&public), url, None)?.is_some()
+        );
+        // An explicit rotation pin verifies the old pointer.
+        assert!(
+            fetch_remote_pointer(&source, Some(&fingerprint), None, &[], None, url, None)?
+                .is_some()
+        );
+
+        let other_key = ed25519_dalek::SigningKey::from_bytes(&[8u8; 32]);
+        let other = remote::publisher_fingerprint(&hex(&other_key.verifying_key().to_bytes()))?;
+        assert!(
+            fetch_remote_pointer(
+                &source,
+                None,
+                None,
+                std::slice::from_ref(&other),
+                None,
+                url,
+                None
+            )
+            .is_err(),
+            "a substituted signer must be rejected"
+        );
+        Ok(())
     }
 
     fn publish_request<'a>(
@@ -804,8 +945,16 @@ mod tests {
         // `publisher.json` but no `index.json`) retries at sequence 1. Only
         // `remote::publish` consults the committed publisher state.
         assert!(
-            fetch_remote_pointer(&EmptySource, None, None, None, "s3://bucket/prefix", None)?
-                .is_none()
+            fetch_remote_pointer(
+                &EmptySource,
+                None,
+                None,
+                &[],
+                None,
+                "s3://bucket/prefix",
+                None,
+            )?
+            .is_none()
         );
         Ok(())
     }

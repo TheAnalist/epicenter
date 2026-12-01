@@ -231,6 +231,11 @@ pub fn fetch_and_import(request: &FetchRequest<'_>) -> Result<FetchReport> {
     let origin = vault::UnitOrigin {
         endpoint: endpoint.to_string(),
         key_id: pointer.key_id.clone(),
+        fingerprint: if pointer.public_key.is_empty() {
+            None
+        } else {
+            Some(super::publisher_fingerprint(&pointer.public_key)?)
+        },
     };
     let main_writable = vault::store_accepts_imports(request.store_root);
     let target = if !main_writable {
