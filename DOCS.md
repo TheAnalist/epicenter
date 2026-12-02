@@ -521,37 +521,8 @@ Onboarding has three modes:
   ```
   The key and fingerprint are derived locally; no first-use fetch and no trust in the bucket.
 
-A public bucket is read anonymously over HTTPS; a private bucket uses SigV4 with a read-only
-role or profile. Both still pin the publisher fingerprint.
-
-**Public bucket — anonymous HTTPS:**
-
-```bash
-epicenter setup --remote-url "https://BUCKET.s3.REGION.amazonaws.com/PREFIX" \
-  --remote-key-fingerprint ed25519:<32 hex> --remote-tier libraries
-```
-
-The CI reader needs no AWS credentials and no `id-token` permission:
-
-```yaml
-jobs:
-  test:
-    runs-on: ubuntu-latest
-    permissions:
-      contents: read
-    env:
-      CARGO_HOME: /home/runner/.cargo
-      EPICENTER_REMOTE_URL: https://${{ vars.S3_BUCKET }}.s3.${{ vars.AWS_REGION }}.amazonaws.com/${{ vars.S3_PREFIX }}
-      EPICENTER_REMOTE_KEY_FINGERPRINT: ${{ vars.EPICENTER_REMOTE_KEY_FINGERPRINT }}
-      EPICENTER_REMOTE_MIN_SEQUENCE: ${{ vars.EPICENTER_REMOTE_MIN_SEQUENCE }}
-    steps:
-      - uses: actions/checkout@v4
-      - uses: dtolnay/rust-toolchain@master
-        with:
-          toolchain: 1.91.0
-      - run: cargo install epicenter-cli --version <pinned> --locked
-      - run: epicenter exec -- cargo test --locked
-```
+A private bucket uses SigV4 with a read-only role or profile; a public bucket is read anonymously
+over HTTPS. Both still pin the publisher fingerprint.
 
 **Private bucket — SigV4 read-only:**
 
@@ -594,12 +565,44 @@ jobs:
       - run: epicenter exec -- cargo test --locked
 ```
 
+**Public bucket — anonymous HTTPS (optional):**
+
+Use this only when every published artifact is already public. A public bucket exposes package
+names, versions, checksums, the publisher public key and CI metadata to anyone with the URL.
+
+```bash
+epicenter setup --remote-url "https://BUCKET.s3.REGION.amazonaws.com/PREFIX" \
+  --remote-key-fingerprint ed25519:<32 hex> --remote-tier libraries
+```
+
+The CI reader needs no AWS credentials and no `id-token` permission:
+
+```yaml
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    env:
+      CARGO_HOME: /home/runner/.cargo
+      EPICENTER_REMOTE_URL: https://${{ vars.S3_BUCKET }}.s3.${{ vars.AWS_REGION }}.amazonaws.com/${{ vars.S3_PREFIX }}
+      EPICENTER_REMOTE_KEY_FINGERPRINT: ${{ vars.EPICENTER_REMOTE_KEY_FINGERPRINT }}
+      EPICENTER_REMOTE_MIN_SEQUENCE: ${{ vars.EPICENTER_REMOTE_MIN_SEQUENCE }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: 1.91.0
+      - run: cargo install epicenter-cli --version <pinned> --locked
+      - run: epicenter exec -- cargo test --locked
+```
+
 `--trust-on-first-use` is only for a private `s3://` endpoint whose write access is already the
 trust boundary. Teams and CI readers should use `--remote-key-fingerprint` instead.
 
 `EPICENTER_REMOTE_MIN_SEQUENCE` is optional but recommended for fresh readers; the publisher
-prints the sequence. For fork PRs, GitHub gives no secrets. Use anonymous HTTPS with a
-pre-pinned fingerprint, or skip the remote and build locally with
+prints the sequence. For fork PRs, GitHub gives no secrets. On a private bucket, skip the remote
+and build locally; on a public bucket, use anonymous HTTPS with a pre-pinned fingerprint:
 `epicenter exec --no-remote -- cargo test --locked`.
 
 **Reader rules:**
