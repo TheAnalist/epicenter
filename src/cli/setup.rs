@@ -9,6 +9,17 @@ use epicenter_cli::{config, exec, paths, profile, remote, settings, util};
 use super::args::{SetupArgs, WrapperArg};
 use super::label;
 
+/// The endpoint this run validates against. A configured endpoint always wins;
+/// an environment URL is visible only while an environment pin governs the
+/// shell, so it is never promoted to trusted setup state on its own.
+fn effective_remote_url<'a>(
+    configured_url: Option<&'a str>,
+    env_pin: bool,
+    env_url: Option<&'a str>,
+) -> Option<&'a str> {
+    configured_url.or(if env_pin { env_url } else { None })
+}
+
 fn resolve_remote_key_arg(raw: &str) -> Result<String> {
     let trimmed = raw.trim();
     if settings::is_publisher_key_hex(trimmed) {
@@ -314,12 +325,22 @@ pub(super) fn cmd_setup(args: &SetupArgs, settings: &settings::Settings) -> Resu
         .map(settings::normalize_remote_url)
         .transpose()?;
     let existing = settings.global_remote();
-    // Resolve the effective URL once: a configured endpoint can trigger
-    // first-use just like an explicit --remote-url, but only the explicit
-    // override is written back.
-    let effective_url = remote_url
+    let configured_url = remote_url
         .as_deref()
         .or(existing.and_then(|remote| remote.url.as_deref()));
+    // Resolve the effective URL once: a configured endpoint can trigger
+    // first-use just like an explicit --remote-url, but only the explicit
+    // override is written back. An environment URL qualifies only while an
+    // environment pin governs the shell; otherwise it stays a valid but
+    // untrusted reader override that setup must not persist or pin.
+    let env_pin =
+        !args.remote_off && configured_url.is_none() && settings::environment_remote_pin()?;
+    let env_url = if env_pin {
+        settings::environment_remote_url()?
+    } else {
+        None
+    };
+    let effective_url = effective_remote_url(configured_url, env_pin, env_url.as_deref());
     let (remote_key, remote_key_fingerprint) = resolve_remote_pin(args, effective_url, settings)?;
     let remote_tier = args.remote_tier.map(Into::into);
     if !args.remote_off {
@@ -815,6 +836,25 @@ mod first_use_tests {
 
     fn hex(bytes: &[u8]) -> String {
         bytes.iter().map(|byte| format!("{byte:02x}")).collect()
+    }
+
+    #[test]
+    fn environment_url_is_effective_only_with_an_environment_pin() {
+        assert_eq!(
+            effective_remote_url(None, false, Some("s3://env/prefix")),
+            None,
+            "an untrusted environment URL must stay invalid on its own"
+        );
+        assert_eq!(
+            effective_remote_url(None, true, Some("s3://env/prefix")),
+            Some("s3://env/prefix")
+        );
+        assert_eq!(
+            effective_remote_url(Some("s3://explicit/prefix"), true, Some("s3://env/prefix")),
+            Some("s3://explicit/prefix"),
+            "the configured URL wins"
+        );
+        assert_eq!(effective_remote_url(None, true, None), None);
     }
 
     /// A self-signed pointer carrying its public key, as first use expects.

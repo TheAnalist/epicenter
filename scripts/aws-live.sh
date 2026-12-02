@@ -13,9 +13,11 @@ MODE="${1:-}"
 
 WORK="$(mktemp -d "${TMPDIR:-/tmp}/epicenter-aws-live.XXXXXX")"
 mkdir -p "$WORK/logs"
+PUBLISHER_SEED=""
 
 cleanup_work() {
   local status=$?
+  [ -z "$PUBLISHER_SEED" ] || rm -f "$PUBLISHER_SEED"
   if [ "$status" -eq 0 ]; then
     rm -rf "$WORK"
   else
@@ -65,6 +67,13 @@ case "$MODE" in
     copy_project "$WORK/project"
     mkdir -p "$WORK/home-publisher"
 
+    # The throwaway prefix still needs a real identity: CI refuses to mint a
+    # managed one non-interactively. Keep the seed private and pass it only to
+    # the publish commands, never to logs or other steps.
+    PUBLISHER_SEED="$WORK/publisher.seed"
+    (umask 077 && openssl rand -hex 32 > "$PUBLISHER_SEED")
+    [ -s "$PUBLISHER_SEED" ] || fail "the temporary publisher seed was not created"
+
     note "harvesting the publisher store"
     (
       cd "$WORK/project"
@@ -77,8 +86,9 @@ case "$MODE" in
       (
         cd "$WORK/project"
         HOME="$WORK/home-publisher" \
+          EPICENTER_PUBLISHER_KEY="$(cat "$PUBLISHER_SEED")" \
           "$BIN" store publish --url "s3://$S3_BUCKET/$PREFIX" --tier libraries --profile debug \
-            --publisher-state "$WORK/publisher-state"
+            --publisher-state "$WORK/publisher-state" --print-public-key "$@"
       ) >"$log" 2>&1
     }
 
@@ -93,10 +103,8 @@ case "$MODE" in
     SEQ2="$(sequence_of "$WORK/logs/publish-2.log")"
     [ "$SEQ2" -gt "$SEQ1" ] || fail "the publish sequence did not advance"
 
-    KEYFILE="$(find "$WORK/publisher-state" -type f -name '*.key' -print -quit)"
-    [ -n "$KEYFILE" ] || fail "the publisher private key file was not found"
-    if grep -R -F -q -f "$KEYFILE" "$WORK/logs"; then
-      fail "the publisher private key appeared in logs"
+    if grep -R -F -q -f "$PUBLISHER_SEED" "$WORK/logs"; then
+      fail "the publisher seed appeared in logs"
     fi
     if aws s3 ls "s3://$S3_BUCKET/$PREFIX/" --recursive --region "$AWS_REGION" 2>/dev/null | grep -q '\.key$'; then
       fail "a private key file was uploaded"

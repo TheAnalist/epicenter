@@ -1225,6 +1225,13 @@ pub fn environment_remote_pin() -> Result<bool> {
     Ok(env.key.is_some() || env.key_file.is_some() || env.fingerprint.is_some())
 }
 
+/// The endpoint supplied by `EPICENTER_REMOTE_URL`, if any. Setup resolves it
+/// for validation while an environment pin governs the shell, but never writes
+/// it to the global policy file.
+pub fn environment_remote_url() -> Result<Option<String>> {
+    Ok(remote_env()?.url)
+}
+
 /// Validate a parsed `[remote]` table with the same anchor rules the reader
 /// applies, without loading the whole settings file.
 pub fn validate_remote_anchor(remote: &RemoteFileConfig) -> Result<()> {
@@ -2438,6 +2445,18 @@ mod tests {
         assert!(!remote.enabled);
         assert_eq!(remote.source, Source::Env);
         assert!(remote.publisher_key_fingerprints.is_empty());
+    }
+
+    #[test]
+    fn environment_remote_url_is_available_for_setup_validation() {
+        let env = EnvGuard::new();
+        env.set("EPICENTER_REMOTE_URL", "  https://env.example/root  ");
+        assert_eq!(
+            environment_remote_url().unwrap().as_deref(),
+            Some("https://env.example/root")
+        );
+        env.remove("EPICENTER_REMOTE_URL");
+        assert!(environment_remote_url().unwrap().is_none());
     }
 
     #[test]

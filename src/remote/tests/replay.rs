@@ -36,6 +36,24 @@ fn key_of(remote: &crate::settings::RemotePolicy) -> &str {
         .expect("policy publisher key")
 }
 
+fn canonical_state_path(
+    root: &Path,
+    remote: &crate::settings::RemotePolicy,
+) -> Result<std::path::PathBuf> {
+    Ok(root.join(STATE_DIR).join(format!(
+        "{}.json",
+        state::state_id(endpoint_of(remote), key_of(remote))?
+    )))
+}
+
+fn legacy_state_path(root: &Path, remote: &crate::settings::RemotePolicy) -> std::path::PathBuf {
+    let key_id = crate::settings::remote_key_id(key_of(remote)).expect("key id");
+    root.join(STATE_DIR).join(format!(
+        "{}.json",
+        sha256_hex(format!("{}\0{key_id}", endpoint_of(remote)).as_bytes())
+    ))
+}
+
 #[test]
 fn replay_state_rejects_rollback_and_equivocation() -> Result<()> {
     let dir = tempfile::tempdir()?;
@@ -319,6 +337,183 @@ fn rotation_does_not_inherit_replay_state() -> Result<()> {
             .sequence,
         50
     );
+    Ok(())
+}
+
+#[test]
+fn mixed_version_replay_keeps_the_highest_legacy_and_full_key_watermark() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let donor = tempfile::tempdir()?;
+    let now = now_secs();
+    let key = signing_key(61);
+    let remote = remote_policy(&public_key(&key));
+
+    let canonical = make_index(
+        body_for(&key, now, 9, RemoteTier::Libraries, Vec::new()),
+        &key,
+        now,
+    )?;
+    record_state(dir.path(), &remote, &canonical, now)?;
+
+    // A downgrade accepts 12 and writes only the legacy display-id record.
+    let legacy_high = make_index(
+        body_for(&key, now, 12, RemoteTier::Libraries, Vec::new()),
+        &key,
+        now,
+    )?;
+    record_state(donor.path(), &remote, &legacy_high, now)?;
+    fs::copy(
+        legacy_state_path(donor.path(), &remote),
+        legacy_state_path(dir.path(), &remote),
+    )?;
+
+    assert_eq!(
+        load_state(dir.path(), &remote)?
+            .expect("highest authenticated state")
+            .sequence,
+        12
+    );
+    let stale = make_index(
+        body_for(&key, now, 10, RemoteTier::Libraries, Vec::new()),
+        &key,
+        now,
+    )?;
+    assert!(
+        record_state(dir.path(), &remote, &stale, now).is_err(),
+        "the lower full-key record must not mask the legacy watermark"
+    );
+
+    // The next accepted pointer migrates both records forward.
+    let newer = make_index(
+        body_for(&key, now, 13, RemoteTier::Libraries, Vec::new()),
+        &key,
+        now,
+    )?;
+    record_state(dir.path(), &remote, &newer, now)?;
+    let canonical: state::RemoteState =
+        serde_json::from_slice(&fs::read(canonical_state_path(dir.path(), &remote)?)?)?;
+    let legacy: state::RemoteState =
+        serde_json::from_slice(&fs::read(legacy_state_path(dir.path(), &remote))?)?;
+    assert_eq!(canonical.sequence, 13);
+    assert_eq!(legacy.sequence, 13);
+    assert!(canonical.fingerprint.is_some());
+    assert!(
+        legacy.fingerprint.is_none(),
+        "old binaries must still parse it"
+    );
+    Ok(())
+}
+
+#[test]
+fn same_sequence_conflict_prefers_the_full_key_record_and_refuses_the_other_body() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let donor = tempfile::tempdir()?;
+    let now = now_secs();
+    let key = signing_key(62);
+    let remote = remote_policy(&public_key(&key));
+
+    let mut canonical_body = body_for(&key, now, 7, RemoteTier::Libraries, Vec::new());
+    canonical_body.publisher.ci_job = "ci/canonical".to_string();
+    let canonical = make_index(canonical_body, &key, now)?;
+    record_state(dir.path(), &remote, &canonical, now)?;
+
+    let mut legacy_body = body_for(&key, now, 7, RemoteTier::Libraries, Vec::new());
+    legacy_body.publisher.ci_job = "ci/legacy".to_string();
+    let legacy = make_index(legacy_body, &key, now)?;
+    record_state(donor.path(), &remote, &legacy, now)?;
+    fs::copy(
+        legacy_state_path(donor.path(), &remote),
+        legacy_state_path(dir.path(), &remote),
+    )?;
+
+    let loaded = load_state(dir.path(), &remote)?.expect("resolved state");
+    assert_eq!(loaded.body_sha256, canonical.pointer().body_sha256);
+    assert!(
+        record_state(dir.path(), &remote, &legacy, now).is_err(),
+        "the losing same-sequence body stays refused"
+    );
+    Ok(())
+}
+
+#[test]
+fn same_sequence_conflict_keeps_a_fingerprintless_canonical_record() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let donor = tempfile::tempdir()?;
+    let now = now_secs();
+    let key = signing_key(64);
+    let remote = remote_policy(&public_key(&key));
+
+    let mut canonical_body = body_for(&key, now, 7, RemoteTier::Libraries, Vec::new());
+    canonical_body.publisher.ci_job = "ci/canonical".to_string();
+    let canonical = make_index(canonical_body, &key, now)?;
+    record_state(dir.path(), &remote, &canonical, now)?;
+
+    // Model a canonical record written before the fingerprint field existed.
+    let canonical_path = canonical_state_path(dir.path(), &remote)?;
+    let mut value: serde_json::Value = serde_json::from_slice(&fs::read(&canonical_path)?)?;
+    value
+        .as_object_mut()
+        .expect("state object")
+        .remove("fingerprint");
+    fs::write(&canonical_path, serde_json::to_vec_pretty(&value)?)?;
+
+    // The legacy mirror carries a different body at the same sequence and a
+    // newer fetch time.
+    let mut legacy_body = body_for(&key, now, 7, RemoteTier::Libraries, Vec::new());
+    legacy_body.publisher.ci_job = "ci/legacy".to_string();
+    let legacy = make_index(legacy_body, &key, now)?;
+    record_state(donor.path(), &remote, &legacy, now + 10)?;
+    fs::copy(
+        legacy_state_path(donor.path(), &remote),
+        legacy_state_path(dir.path(), &remote),
+    )?;
+
+    let loaded = load_state(dir.path(), &remote)?.expect("resolved state");
+    assert_eq!(loaded.body_sha256, canonical.pointer().body_sha256);
+    assert_eq!(loaded.fetched_at, now);
+    assert!(
+        record_state(dir.path(), &remote, &legacy, now + 10).is_err(),
+        "the losing same-sequence body stays refused"
+    );
+    Ok(())
+}
+
+#[test]
+fn fingerprint_status_resolves_duplicate_records_to_the_highest_sequence() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let donor = tempfile::tempdir()?;
+    let now = now_secs();
+    let key = signing_key(63);
+    let public = public_key(&key);
+    let remote = remote_policy(&public);
+    let fingerprint = publisher_fingerprint(&public)?;
+
+    let lower = make_index(
+        body_for(&key, now, 4, RemoteTier::Libraries, Vec::new()),
+        &key,
+        now,
+    )?;
+    record_state(dir.path(), &remote, &lower, now)?;
+    let higher = make_index(
+        body_for(&key, now, 11, RemoteTier::Libraries, Vec::new()),
+        &key,
+        now,
+    )?;
+    record_state(donor.path(), &remote, &higher, now)?;
+    fs::copy(
+        legacy_state_path(donor.path(), &remote),
+        legacy_state_path(dir.path(), &remote),
+    )?;
+
+    let mut pinned = remote.clone();
+    pinned.publisher_key = None;
+    pinned.key_id = None;
+    pinned.publisher_key_fingerprint = Some(fingerprint);
+    pinned.publisher_key_fingerprints = Vec::new();
+
+    let status = state::status_fingerprint_at(dir.path(), &pinned)?.expect("resolved status");
+    assert_eq!(status.sequence, 11);
+    assert_eq!(status.key_id, crate::settings::remote_key_id(&public)?);
     Ok(())
 }
 

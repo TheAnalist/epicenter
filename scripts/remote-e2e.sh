@@ -12,9 +12,11 @@ mkdir -p "$CARGO_HOME"
 
 WORK="$(mktemp -d "${TMPDIR:-/tmp}/epicenter-e2e.XXXXXX")"
 mkdir -p "$WORK/logs" "$WORK/mc"
+PUBLISHER_SEED=""
 
 cleanup() {
   local status=$?
+  [ -z "$PUBLISHER_SEED" ] || rm -f "$PUBLISHER_SEED"
   docker rm -f epicenter-e2e-minio >/dev/null 2>&1 || true
   if [ "$status" -eq 0 ]; then
     rm -rf "$WORK"
@@ -162,9 +164,10 @@ publish_once() {
   (
     cd "$WORK/publisher"
     HOME="$WORK/home-publisher" \
+      EPICENTER_PUBLISHER_KEY="$(cat "$PUBLISHER_SEED")" \
       AWS_ACCESS_KEY_ID="$PUB_USER" AWS_SECRET_ACCESS_KEY="$PUB_PASS" \
       "$BIN" store publish --url "s3://epicenter-e2e/deps" --tier libraries --profile debug \
-        --publisher-state "$WORK/publisher-state" "$@"
+        --publisher-state "$WORK/publisher-state" --print-public-key "$@"
   ) >"$log" 2>&1
 }
 
@@ -183,6 +186,12 @@ with open(sys.argv[1]) as fh:
     print(json.load(fh)["body_sha256"])
 PY
 }
+
+# MinIO still needs a real identity: CI refuses to mint a managed one
+# non-interactively. Keep the seed private and pass it only to publish.
+PUBLISHER_SEED="$WORK/publisher.seed"
+(umask 077 && openssl rand -hex 32 > "$PUBLISHER_SEED")
+[ -s "$PUBLISHER_SEED" ] || fail "the temporary publisher seed was not created"
 
 note "rehearsing the publish without remote writes"
 publish_once "$WORK/logs/publish-dry-run.log" --dry-run
@@ -235,7 +244,7 @@ if (
 ) >"$WORK/logs/firstuse.log" 2>&1; then
   fail "an unpinned reader was accepted"
 fi
-grep -q "requires --remote-key" "$WORK/logs/firstuse.log" || fail "unexpected first-use refusal"
+grep -q "first use cannot verify" "$WORK/logs/firstuse.log" || fail "unexpected first-use refusal"
 
 note "reading with read-only credentials"
 reader_setup "$WORK/home-reader" "$WORK/cache-reader" "$WORK/logs/reader-setup.log"
@@ -279,10 +288,14 @@ grep -qiE 'roll|replay|sequence' "$WORK/logs/reader-replay.log" || fail "the rep
 mc pipe pub/epicenter-e2e/deps/index.json < "$WORK/index-seq2.json" >/dev/null
 
 note "scanning uploaded objects for seed material"
-if ! objects="$(mc find pub/epicenter-e2e/deps --name '*.key' --print)"; then
+if ! objects="$(mc find pub/epicenter-e2e/deps --name '*.key')"; then
   fail "listing uploaded objects failed"
 fi
 [ -z "$objects" ] || fail "a private key file was uploaded"
+if ! objects="$(mc find pub/epicenter-e2e/deps --name '*.seed')"; then
+  fail "listing uploaded objects failed"
+fi
+[ -z "$objects" ] || fail "a publisher seed file was uploaded"
 
 note "offline: the cached valid index must be reused"
 docker stop epicenter-e2e-minio >/dev/null
@@ -292,10 +305,8 @@ fi
 grep -qiE 'offline|cached|already|imported' "$WORK/logs/reader-offline.log" || fail "the offline path was not reported"
 
 note "scanning logs and uploaded objects for seed material"
-KEYFILE="$(find "$WORK/publisher-state" -type f -name '*.key' -print -quit)"
-[ -n "$KEYFILE" ] || fail "the publisher private key file was not found"
-if grep -R -F -q -f "$KEYFILE" "$WORK/logs"; then
-  fail "the publisher private key appeared in logs"
+if grep -R -F -q -f "$PUBLISHER_SEED" "$WORK/logs"; then
+  fail "the publisher seed appeared in logs"
 fi
 if grep -R -q 'BEGIN .*PRIVATE KEY' "$WORK/logs"; then
   fail "private key material appeared in logs"

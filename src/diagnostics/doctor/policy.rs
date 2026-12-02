@@ -111,8 +111,19 @@ pub fn profile(settings: &Settings) -> Result<ProfileSummary> {
     let (cargo_home, cargo_home_source) = effective_cargo_home(settings)?;
     let remote = settings.remote()?;
     let trust = remote_trust(&remote);
+    // A fingerprint-only pin has no full key to key the replay state file, so
+    // resolve the watermark by scanning the trusted local records instead.
+    let remote_status = if remote.publisher_key.is_some() {
+        Some(crate::remote::status(&remote))
+    } else if remote.publisher_key_fingerprint.is_some()
+        || !remote.publisher_key_fingerprints.is_empty()
+    {
+        Some(crate::remote::status_fingerprint(&remote))
+    } else {
+        None
+    };
     let last_sequence = if remote.enabled {
-        last_accepted_sequence(&remote)
+        resolved_last_sequence(remote_status.as_ref())
     } else {
         None
     };
@@ -137,16 +148,6 @@ pub fn profile(settings: &Settings) -> Result<ProfileSummary> {
         .and_then(profiles)
         .unwrap_or_else(|| (ProfileValues::default(), ProfileValues::default(), false));
     let remote_url = remote.redacted_url();
-    // A fingerprint-only pin has no full key to key the replay state file, so
-    // `status` (full-key identity) would report a false error; the sequence
-    // line reports the last watermark as unavailable offline.
-    let remote_status = if remote.publisher_key.is_some() {
-        Some(crate::remote::status(&remote))
-    } else if !remote.publisher_key_fingerprints.is_empty() {
-        Some(crate::remote::status_fingerprint(&remote))
-    } else {
-        None
-    };
     let (remote_index, remote_index_error) = match remote_status {
         Some(Ok(status)) => (status, None),
         Some(Err(err)) => (
@@ -918,14 +919,16 @@ fn sequence_line(floor: Option<u64>, last: Option<u64>) -> String {
     }
 }
 
-/// Last accepted sequence from the local replay state. The state is keyed by
-/// the full public key, so a fingerprint-only pin cannot read it offline.
-fn last_accepted_sequence(remote: &settings::RemotePolicy) -> Option<u64> {
-    remote.publisher_key.as_ref()?;
-    crate::remote::load_state(remote)
-        .ok()
-        .flatten()
-        .map(|state| state.sequence)
+/// Last accepted sequence resolved from a local status lookup. `None` means no
+/// readable state, not a failed lookup with an older watermark.
+fn resolved_last_sequence(
+    status: Option<&Result<Option<crate::remote::IndexStatus>>>,
+) -> Option<u64> {
+    status?
+        .as_ref()
+        .ok()?
+        .as_ref()
+        .map(|status| status.sequence)
 }
 
 fn effective_cargo_home(policy: &Settings) -> Result<(PathBuf, settings::Source)> {
@@ -1309,6 +1312,39 @@ mod tests {
         let unknown = sequence_line(None, None);
         assert!(unknown.contains("floor none"), "{unknown}");
         assert!(unknown.contains("unavailable"), "{unknown}");
+    }
+
+    fn status(sequence: u64) -> crate::remote::IndexStatus {
+        crate::remote::IndexStatus {
+            endpoint: "https://cache.example/root".to_string(),
+            key_id: "ed25519:0011223344556677".to_string(),
+            sequence,
+            body_sha256: "00".repeat(32),
+            expires: 1,
+            fetched_at: 1,
+            publisher: crate::remote::PublisherMetadata {
+                tool: "test".to_string(),
+                source_commit: "00".repeat(20),
+                built_at: 1,
+                ci_job: "ci/test".to_string(),
+                notes: String::new(),
+            },
+            mismatches: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn fingerprint_status_reports_the_resolved_sequence() {
+        // A fingerprint-only pin now resolves its watermark through status.
+        let resolved = Some(Ok(Some(status(12))));
+        assert_eq!(resolved_last_sequence(resolved.as_ref()), Some(12));
+        // No local state stays unavailable rather than inventing a sequence.
+        assert_eq!(resolved_last_sequence(Some(&Ok(None))), None);
+        assert_eq!(
+            resolved_last_sequence(Some(&Err(anyhow::anyhow!("unreadable")))),
+            None
+        );
+        assert_eq!(resolved_last_sequence(None), None);
     }
 
     #[test]

@@ -945,6 +945,7 @@ mod fingerprint_provenance_tests {
             source.path(),
         )?;
         import_units(store.path(), "generation", "test", &[unit], Some(&old))?;
+        let stored = load_manifest(store.path(), "generation")?.expect("manifest");
 
         let new = UnitOrigin {
             fingerprint: Some("ed25519:00112233445566778899aabbccddeeff".into()),
@@ -969,7 +970,20 @@ mod fingerprint_provenance_tests {
             b"demo",
             source.path(),
         )?;
-        import_units(store.path(), "generation", "test", &[unit], Some(&new))?;
+        // `raw_unit` derives the stamp from the clock; reuse the stored unit so
+        // the reimport sees identical metadata and only refreshes provenance.
+        let unit = ImportUnit {
+            stamp: stored.units[0].stamp,
+            ..unit
+        };
+        let report = import_units(store.path(), "generation", "test", &[unit], Some(&new))?;
+        assert_eq!(report.stored, 0, "identical bytes are not rewritten");
+        let manifest = load_manifest(store.path(), "generation")?.expect("manifest");
+        assert_eq!(
+            manifest.units[0].origin.as_ref(),
+            Some(&new),
+            "the reimport records the fingerprint provenance"
+        );
         let unit = raw_unit(
             "demo-0000000000000001",
             "lib-demo",

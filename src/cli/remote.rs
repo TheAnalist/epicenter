@@ -20,10 +20,7 @@ pub(super) fn cmd_publish(args: &PublishArgs, settings: &settings::Settings) -> 
         // A rotation deliberately changes the pinned identity; do not treat
         // the old global pin as an expectation for the new key.
         None if args.rotate_key || args.previous_fingerprint.is_some() => None,
-        None => policy
-            .publisher_key
-            .clone()
-            .or_else(|| policy.publisher_key_fingerprint.clone()),
+        None => configured_expectation(&policy),
     };
     // Validate and quote every reader handoff value before staging starts: an
     // invalid --reader-url must fail before any object is uploaded, not after
@@ -218,6 +215,20 @@ pub(super) fn cmd_publish(args: &PublishArgs, settings: &settings::Settings) -> 
         )
     );
     Ok(())
+}
+
+/// A configured pin is an expectation for the publishing identity only when it
+/// covers the whole trust set. A rotation overlap accepts any listed
+/// fingerprint, which a single `--expect-key-id` cannot express; the preflight
+/// signature check already enforces membership.
+fn configured_expectation(policy: &settings::RemotePolicy) -> Option<String> {
+    if policy.publisher_key_fingerprints.len() > 1 {
+        return None;
+    }
+    policy
+        .publisher_key
+        .clone()
+        .or_else(|| policy.publisher_key_fingerprint.clone())
 }
 
 /// Normalize the reader-facing URL before staging. The printed handoff is only
@@ -830,6 +841,32 @@ mod tests {
             .is_err(),
             "a substituted signer must be rejected"
         );
+        Ok(())
+    }
+
+    #[test]
+    fn rotation_overlap_does_not_narrow_the_publish_expectation() -> Result<()> {
+        let public = hex(&ed25519_dalek::SigningKey::from_bytes(&[7u8; 32])
+            .verifying_key()
+            .to_bytes());
+        let other = hex(&ed25519_dalek::SigningKey::from_bytes(&[8u8; 32])
+            .verifying_key()
+            .to_bytes());
+        let fingerprint = remote::publisher_fingerprint(&public)?;
+        let other_fingerprint = remote::publisher_fingerprint(&other)?;
+
+        let mut policy = settings::RemotePolicy::pin_only();
+        policy.publisher_key_fingerprint = Some(fingerprint.clone());
+        policy.publisher_key_fingerprints = vec![fingerprint.clone(), other_fingerprint];
+
+        assert_eq!(
+            configured_expectation(&policy),
+            None,
+            "a rotation overlap must accept either configured pin"
+        );
+
+        policy.publisher_key_fingerprints = vec![fingerprint.clone()];
+        assert_eq!(configured_expectation(&policy), Some(fingerprint));
         Ok(())
     }
 

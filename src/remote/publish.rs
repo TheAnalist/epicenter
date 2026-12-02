@@ -46,17 +46,16 @@ thread_local! {
 }
 
 fn env_os(name: &str) -> Option<std::ffi::OsString> {
+    // Tests see only the map they install, so an ambient publisher seed or
+    // state path can never make a managed-key test take the external path.
     #[cfg(test)]
-    if let Some(value) =
-        TEST_ENV.with(|env| env.borrow().as_ref().and_then(|env| env.get(name).cloned()))
     {
-        return Some(value);
+        TEST_ENV.with(|env| env.borrow().as_ref().and_then(|env| env.get(name).cloned()))
     }
-    #[cfg(test)]
-    if TEST_ENV.with(|env| env.borrow().is_some()) {
-        return None;
+    #[cfg(not(test))]
+    {
+        std::env::var_os(name)
     }
-    std::env::var_os(name)
 }
 
 /// Everything one publish invocation needs. Paths are borrowed so the CLI can
