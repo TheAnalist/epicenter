@@ -1,9 +1,8 @@
 name: remote-e2e
 
+# MinIO is deferred: AWS live is the release gate. Keep this lane manual for
+# local transport checks until the MinIO harness is retired.
 on:
-  pull_request:
-  schedule:
-    - cron: '0 2 * * *'
   workflow_dispatch:
 
 permissions:

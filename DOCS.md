@@ -521,8 +521,53 @@ Onboarding has three modes:
   ```
   The key and fingerprint are derived locally; no first-use fetch and no trust in the bucket.
 
-Readers need no credentials for a public HTTPS endpoint. A private S3 bucket needs a read-only
-role. CI readers on the same runner class as the publisher:
+A public bucket is read anonymously over HTTPS; a private bucket uses SigV4 with a read-only
+role or profile. Both still pin the publisher fingerprint.
+
+**Public bucket — anonymous HTTPS:**
+
+```bash
+epicenter setup --remote-url "https://BUCKET.s3.REGION.amazonaws.com/PREFIX" \
+  --remote-key-fingerprint ed25519:<32 hex> --remote-tier libraries
+```
+
+The CI reader needs no AWS credentials and no `id-token` permission:
+
+```yaml
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    env:
+      CARGO_HOME: /home/runner/.cargo
+      EPICENTER_REMOTE_URL: https://${{ vars.S3_BUCKET }}.s3.${{ vars.AWS_REGION }}.amazonaws.com/${{ vars.S3_PREFIX }}
+      EPICENTER_REMOTE_KEY_FINGERPRINT: ${{ vars.EPICENTER_REMOTE_KEY_FINGERPRINT }}
+      EPICENTER_REMOTE_MIN_SEQUENCE: ${{ vars.EPICENTER_REMOTE_MIN_SEQUENCE }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: 1.91.0
+      - run: cargo install epicenter-cli --version <pinned> --locked
+      - run: epicenter exec -- cargo test --locked
+```
+
+**Private bucket — SigV4 read-only:**
+
+Keep Block Public Access on and give readers only `s3:GetObject` on
+`arn:aws:s3:::BUCKET/PREFIX/*` (optionally `s3:ListBucket` scoped with `s3:prefix = "PREFIX/*"`).
+The reader role trusts only the reader workflow or environment; it never receives write permission.
+
+A developer with a read-only AWS profile:
+
+```bash
+AWS_PROFILE=epicenter-reader epicenter setup --remote-url s3://BUCKET/PREFIX \
+  --remote-key-fingerprint ed25519:<32 hex> --remote-tier libraries
+AWS_PROFILE=epicenter-reader epicenter exec -- cargo build --locked
+```
+
+The CI reader assumes its read-only role through OIDC:
 
 ```yaml
 jobs:
@@ -548,6 +593,9 @@ jobs:
           aws-region: ${{ vars.AWS_REGION }}
       - run: epicenter exec -- cargo test --locked
 ```
+
+`--trust-on-first-use` is only for a private `s3://` endpoint whose write access is already the
+trust boundary. Teams and CI readers should use `--remote-key-fingerprint` instead.
 
 `EPICENTER_REMOTE_MIN_SEQUENCE` is optional but recommended for fresh readers; the publisher
 prints the sequence. For fork PRs, GitHub gives no secrets. Use anonymous HTTPS with a
