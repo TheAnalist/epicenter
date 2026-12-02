@@ -23,11 +23,8 @@ allow = [
   "Unicode-3.0",
   "Unlicense",
   "Zlib",
+  "GPL-3.0-or-later",
 ]
-
-[[licenses.exceptions]]
-name = "epicenter-cli"
-allow = ["GPL-3.0-or-later"]
 
 [bans]
 multiple-versions = "warn"
