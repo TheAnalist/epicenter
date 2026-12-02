@@ -3,7 +3,8 @@ use std::path::Path;
 use clap::Parser;
 
 use super::args::{
-    Cli, Command, DevDebugArg, LinkerArg, PresetArg, RemoteTierArg, StoreCommand, WrapperArg,
+    Cli, Command, DevDebugArg, KeyCommand, LinkerArg, PresetArg, RemoteTierArg, StoreCommand,
+    WrapperArg,
 };
 
 #[test]
@@ -296,6 +297,188 @@ fn publish_accepts_ci_flags() {
             assert_eq!(args.valid_for, "7d");
             assert!(args.dry_run);
             assert!(args.reset_sequence);
+        }
+        _ => panic!("expected store publish"),
+    }
+}
+
+#[test]
+fn setup_accepts_remote_pins_and_first_use_flags() {
+    let cli = Cli::try_parse_from([
+        "epicenter",
+        "setup",
+        "--remote-url",
+        "s3://bucket/prefix",
+        "--remote-key-fingerprint",
+        "ed25519:00112233445566778899aabbccddeeff",
+        "--remote-tier",
+        "libraries",
+        "--trust-on-first-use",
+        "--yes",
+    ])
+    .unwrap();
+    match cli.command {
+        Command::Setup(args) => {
+            assert_eq!(
+                args.remote_key_fingerprint.as_deref(),
+                Some("ed25519:00112233445566778899aabbccddeeff")
+            );
+            assert!(args.trust_on_first_use && args.yes);
+        }
+        _ => panic!("expected setup"),
+    }
+
+    let cli = Cli::try_parse_from([
+        "epicenter",
+        "setup",
+        "--remote-url",
+        "s3://bucket/prefix",
+        "--publisher-key-file",
+        "seed.hex",
+        "--require-pin",
+    ])
+    .unwrap();
+    match cli.command {
+        Command::Setup(args) => {
+            assert_eq!(
+                args.publisher_key_file.as_deref(),
+                Some(Path::new("seed.hex"))
+            );
+            assert!(args.require_pin);
+        }
+        _ => panic!("expected setup"),
+    }
+}
+
+#[test]
+fn setup_rejects_conflicting_remote_pins() {
+    for flags in [
+        ["--remote-key", "00"],
+        [
+            "--remote-key-fingerprint",
+            "ed25519:00112233445566778899aabbccddeeff",
+        ],
+        ["--publisher-key-file", "seed.hex"],
+    ] {
+        let error = Cli::try_parse_from([
+            "epicenter",
+            "setup",
+            "--remote-url",
+            "s3://bucket/prefix",
+            flags[0],
+            flags[1],
+            "--publisher-key-file",
+            "other.hex",
+        ])
+        .err()
+        .unwrap_or_else(|| panic!("{} must conflict with --publisher-key-file", flags[0]));
+        assert_eq!(error.kind(), clap::error::ErrorKind::ArgumentConflict);
+    }
+
+    let error = Cli::try_parse_from([
+        "epicenter",
+        "setup",
+        "--trust-on-first-use",
+        "--require-pin",
+    ])
+    .err()
+    .expect("--trust-on-first-use and --require-pin conflict");
+    assert_eq!(error.kind(), clap::error::ErrorKind::ArgumentConflict);
+}
+
+#[test]
+fn store_key_show_parses() {
+    let cli = Cli::try_parse_from([
+        "epicenter",
+        "store",
+        "key",
+        "show",
+        "--publisher-key-file",
+        "seed.hex",
+    ])
+    .unwrap();
+    match cli.command {
+        Command::Store {
+            command:
+                StoreCommand::Key {
+                    command: KeyCommand::Show(args),
+                },
+        } => assert_eq!(
+            args.publisher_key_file.as_deref(),
+            Some(Path::new("seed.hex"))
+        ),
+        _ => panic!("expected store key show"),
+    }
+}
+
+#[test]
+fn key_show_never_prints_the_seed() -> anyhow::Result<()> {
+    let dir = tempfile::tempdir()?;
+    let seed = "11".repeat(32);
+    let file = dir.path().join("seed.hex");
+    epicenter_cli::util::write_atomic_private(&file, format!("{seed}\n").as_bytes())?;
+    let info = epicenter_cli::remote::external_publisher_key(Some(&file))?.expect("seed derived");
+    assert_eq!(
+        info.fingerprint,
+        epicenter_cli::settings::remote_key_fingerprint(&info.public_key)?
+    );
+    let cli = Cli::try_parse_from([
+        "epicenter",
+        "store",
+        "key",
+        "show",
+        "--publisher-key-file",
+        file.to_str().expect("utf-8 path"),
+    ])?;
+    let args = match cli.command {
+        Command::Store {
+            command:
+                StoreCommand::Key {
+                    command: KeyCommand::Show(args),
+                },
+        } => args,
+        _ => panic!("expected store key show"),
+    };
+    let printed =
+        super::store::key_show_text(&args, &epicenter_cli::settings::Settings::default())?;
+    assert!(printed.contains(&info.public_key), "{printed}");
+    assert!(printed.contains(&info.fingerprint), "{printed}");
+    assert!(!printed.contains(&seed), "the seed must never be printed");
+    Ok(())
+}
+
+#[test]
+fn publish_accepts_handoff_and_rotation_flags() {
+    let cli = Cli::try_parse_from([
+        "epicenter",
+        "store",
+        "publish",
+        "--url",
+        "s3://bucket/prefix",
+        "--publisher-key-file",
+        "seed.hex",
+        "--previous-fingerprint",
+        "ed25519:00112233445566778899aabbccddeeff",
+        "--expect-fingerprint",
+        "ed25519:ffeeddccbbaa99887766554433221100",
+        "--expect-key-id",
+        "ffeeddccbbaa99887766554433221100",
+        "--print-public-key",
+        "--no-handoff",
+    ])
+    .unwrap();
+    match cli.command {
+        Command::Store {
+            command: StoreCommand::Publish(args),
+        } => {
+            assert_eq!(
+                args.publisher_key_file.as_deref(),
+                Some(Path::new("seed.hex"))
+            );
+            assert!(args.previous_fingerprint.is_some());
+            assert!(args.expect_fingerprint.is_some());
+            assert!(args.expect_key_id.is_some());
+            assert!(args.print_public_key && args.no_handoff);
         }
         _ => panic!("expected store publish"),
     }

@@ -1,0 +1,145 @@
+name: publish-units
+
+on:
+  push:
+    branches: [main]
+  schedule:
+    - cron: '0 4 * * 1'
+  workflow_dispatch:
+    inputs:
+      previous_fingerprint:
+        description: 'Fingerprint (or full public key) of the key that signed the current index'
+        required: false
+        type: string
+      expect_fingerprint:
+        description: 'Expected fingerprint (or full public key) of the new external key'
+        required: false
+        type: string
+      recover_missing_index:
+        description: 'Accept a sequence-1 publisher.json with no index.json (ambiguous: interrupted first publish or deleted pointer)'
+        required: false
+        type: boolean
+        default: false
+
+permissions:
+  contents: read
+
+concurrency:
+  group: epicenter-publish-${{ vars.S3_BUCKET }}-${{ vars.S3_PREFIX }}-linux-x64
+  cancel-in-progress: false
+
+jobs:
+  publish:
+    name: publish trusted Linux units
+    runs-on: ubuntu-latest
+    environment: publish
+    timeout-minutes: 90
+    permissions:
+      contents: read
+      id-token: write
+    env:
+      CARGO_HOME: /home/runner/.cargo
+      CARGO_TERM_COLOR: always
+      EPICENTER_REMOTE: s3://${{ vars.S3_BUCKET }}/${{ vars.S3_PREFIX }}
+      EPICENTER_PUBLISHER_STATE: ${{ runner.temp }}/epicenter-publisher
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc # master
+        with:
+          toolchain: 1.91.0
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          workspaces: .
+          cache-targets: false
+          cache-on-failure: false
+      - name: Install epicenter
+        run: cargo install --path . --locked
+      - uses: aws-actions/configure-aws-credentials@45666896f5d8e0f10ae255413f3a4cdd03bdc8f5 # v6.3.1
+        with:
+          role-to-assume: ${{ vars.AWS_PUBLISH_ROLE_ARN }}
+          aws-region: ${{ vars.AWS_REGION }}
+          role-session-name: epicenter-publish
+      # Upload writes `publisher.json` before the signed pointer, so a missing
+      # `index.json` alone is not proof of a committed sequence. Read the
+      # recorded sequence: an interrupted first publish leaves 1 (safe to
+      # retry), while a lost committed pointer usually leaves a higher one.
+      - name: Refuse a lost remote index
+        env:
+          S3_BUCKET: ${{ vars.S3_BUCKET }}
+          S3_PREFIX: ${{ vars.S3_PREFIX }}
+          EVENT_NAME: ${{ github.event_name }}
+          RECOVER_MISSING_INDEX: ${{ inputs.recover_missing_index }}
+        run: |
+          set -euo pipefail
+          prefix="${S3_PREFIX#/}"
+          prefix="${prefix%/}"
+          key="${prefix:+$prefix/}"
+          exists() {
+            aws s3api head-object --bucket "$S3_BUCKET" --key "$1" >/dev/null 2>&1
+          }
+          if ! exists "${key}publisher.json" || exists "${key}index.json"; then
+            exit 0
+          fi
+          # Print only the sequence: publisher.json must never be echoed.
+          sequence="$(aws s3 cp "s3://${S3_BUCKET}/${key}publisher.json" - \
+            | python3 -c 'import json,sys; print(int(json.load(sys.stdin)["sequence"]))')"
+          if [ "$sequence" -gt 1 ]; then
+            echo "publisher.json records sequence ${sequence} but index.json is missing." >&2
+            echo "A committed pointer was lost; refusing to restart at sequence 1." >&2
+            echo "Restore index.json, or investigate and recover manually with an explicit sequence." >&2
+            echo "The CLI's --reset-sequence only clears its check and cannot raise the sequence on a fresh runner." >&2
+            exit 1
+          fi
+          if [ "$EVENT_NAME" = "workflow_dispatch" ] \
+            && [ "${RECOVER_MISSING_INDEX:-false}" != "true" ]; then
+            echo "publisher.json records sequence 1 with no index.json; metadata cannot" >&2
+            echo "distinguish an interrupted first publish from a deleted sequence-1 pointer." >&2
+            echo "Re-run workflow_dispatch with recover_missing_index=true, or investigate first." >&2
+            exit 1
+          fi
+          echo "warning: publisher.json sequence 1 with no index.json; treating this as an" >&2
+          echo "interrupted first publish (a deleted sequence-1 pointer looks the same)." >&2
+      - name: Build and harvest
+        run: epicenter exec --harvest -- cargo build --locked
+      - name: Rehearse the publish
+        env:
+          EPICENTER_PUBLISHER_KEY: ${{ secrets.EPICENTER_PUBLISHER_KEY }}
+          PREVIOUS_FINGERPRINT: ${{ inputs.previous_fingerprint }}
+          EXPECT_FINGERPRINT: ${{ inputs.expect_fingerprint }}
+        run: |
+          set -euo pipefail
+          if [ -z "${EPICENTER_PUBLISHER_KEY:-}" ]; then
+            echo "EPICENTER_PUBLISHER_KEY is required; refusing to mint an identity" >&2
+            exit 1
+          fi
+          args=()
+          [ -z "${PREVIOUS_FINGERPRINT:-}" ] || args+=(--previous-fingerprint "$PREVIOUS_FINGERPRINT")
+          [ -z "${EXPECT_FINGERPRINT:-}" ] || args+=(--expect-fingerprint "$EXPECT_FINGERPRINT")
+          epicenter store publish --url "$EPICENTER_REMOTE" --tier libraries --profile debug \
+            "${args[@]}" --dry-run 2>&1 | tee "$RUNNER_TEMP/publish-dry-run.log"
+      - name: Publish
+        env:
+          EPICENTER_PUBLISHER_KEY: ${{ secrets.EPICENTER_PUBLISHER_KEY }}
+          PREVIOUS_FINGERPRINT: ${{ inputs.previous_fingerprint }}
+          EXPECT_FINGERPRINT: ${{ inputs.expect_fingerprint }}
+        run: |
+          set -euo pipefail
+          if [ -z "${EPICENTER_PUBLISHER_KEY:-}" ]; then
+            echo "EPICENTER_PUBLISHER_KEY is required; refusing to mint an identity" >&2
+            exit 1
+          fi
+          args=()
+          [ -z "${PREVIOUS_FINGERPRINT:-}" ] || args+=(--previous-fingerprint "$PREVIOUS_FINGERPRINT")
+          [ -z "${EXPECT_FINGERPRINT:-}" ] || args+=(--expect-fingerprint "$EXPECT_FINGERPRINT")
+          epicenter store publish --url "$EPICENTER_REMOTE" --tier libraries --profile debug \
+            "${args[@]}" 2>&1 | tee "$RUNNER_TEMP/publish.log"
+          pattern="$RUNNER_TEMP/seed.pattern"
+          trap 'rm -f "$pattern"' EXIT
+          umask 077
+          printf '%s' "$EPICENTER_PUBLISHER_KEY" > "$pattern"
+          if grep -R -F -q -f "$pattern" "$RUNNER_TEMP"/*.log; then
+            echo "publisher seed appeared in publish logs" >&2
+            exit 1
+          fi

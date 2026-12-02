@@ -168,13 +168,24 @@ pub struct RemoteFileConfig {
     pub url: Option<String>,
     /// Pinned Ed25519 publisher public key, 64 hex characters.
     pub publisher_key: Option<String>,
+    /// Pinned 128-bit publisher-key fingerprint (`ed25519:` + 32 hex).
+    pub publisher_key_fingerprint: Option<String>,
+    /// Rotation overlap: every accepted fingerprint (`ed25519:` + 32 hex).
+    #[serde(default)]
+    pub publisher_key_fingerprints: Vec<String>,
+    /// Replay floor: the signed pointer sequence must be at least this.
+    pub min_sequence: Option<u64>,
 }
 
 impl RemoteFileConfig {
-    /// A project may only tighten the tier; the endpoint and publisher key are
-    /// machine-level trust anchors.
+    /// A project may only tighten the tier; the endpoint and every trust
+    /// anchor are machine-level.
     fn has_non_tier(&self) -> bool {
-        self.url.is_some() || self.publisher_key.is_some()
+        self.url.is_some()
+            || self.publisher_key.is_some()
+            || self.publisher_key_fingerprint.is_some()
+            || !self.publisher_key_fingerprints.is_empty()
+            || self.min_sequence.is_some()
     }
 }
 
@@ -183,10 +194,18 @@ impl RemoteFileConfig {
 pub struct RemotePolicy {
     pub tier: RemoteTier,
     pub tier_source: Source,
+    /// Highest-precedence source that contributed an endpoint, anchor or floor.
+    pub source: Source,
     pub enabled: bool,
     pub url: Option<String>,
     pub publisher_key: Option<String>,
-    /// Stable, short key id derived from the public-key fingerprint.
+    /// Primary 128-bit fingerprint pin (`ed25519:` + 32 hex).
+    pub publisher_key_fingerprint: Option<String>,
+    /// Every accepted fingerprint pin, including the primary one.
+    pub publisher_key_fingerprints: Vec<String>,
+    /// Minimum accepted pointer sequence, when a replay floor is configured.
+    pub min_sequence: Option<u64>,
+    /// Stable, short key id derived from the full public-key pin.
     pub key_id: Option<String>,
     /// Local import/cache directory; always the per-user OS default.
     pub cache: PathBuf,
@@ -196,17 +215,21 @@ pub struct RemotePolicy {
 }
 
 impl RemotePolicy {
-    /// A policy that only carries the publisher pin. Used when the merged
-    /// policy is invalid: fetching stays off, but the revocation filter keeps
-    /// the trusted key.
-    pub fn pin_only(key_id: String) -> Self {
+    /// A policy with no endpoint or fetch: only the publisher trust anchors
+    /// set by the caller. Used when the merged policy is invalid, so the
+    /// revocation filter keeps the trusted keys.
+    pub fn pin_only() -> Self {
         Self {
             tier: RemoteTier::Libraries,
             tier_source: Source::Auto,
+            source: Source::Auto,
             enabled: false,
             url: None,
             publisher_key: None,
-            key_id: Some(key_id),
+            publisher_key_fingerprint: None,
+            publisher_key_fingerprints: Vec::new(),
+            min_sequence: None,
+            key_id: None,
             // Fetching is disabled, so no cache location is resolved: a local
             // restore must not fail because the remote cache is unavailable.
             cache: std::path::PathBuf::new(),
@@ -227,6 +250,7 @@ impl RemotePolicy {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Source {
     Cli,
+    Env,
     Project,
     Global,
     Auto,
@@ -236,6 +260,7 @@ impl Source {
     pub fn as_str(self) -> &'static str {
         match self {
             Source::Cli => "cli",
+            Source::Env => "environment",
             Source::Project => "project epicenter.toml",
             Source::Global => "global epicenter.toml",
             Source::Auto => "auto",
@@ -514,51 +539,70 @@ impl Settings {
         };
 
         let cache = crate::paths::default_remote_cache()?;
-        let Some(global) = global else {
+        let env = remote_env()?;
+        if global.is_none() && env.is_empty() {
             return Ok(RemotePolicy {
                 tier,
                 tier_source,
+                source: Source::Auto,
                 enabled: false,
                 url: None,
                 publisher_key: None,
+                publisher_key_fingerprint: None,
+                publisher_key_fingerprints: Vec::new(),
+                min_sequence: None,
                 key_id: None,
                 cache,
                 transport: RemoteTransport::AnonymousHttps,
                 region: None,
             });
-        };
-        let (url, transport) = match global.url.as_deref() {
+        }
+        let (url, transport) = match env
+            .url
+            .as_deref()
+            .or_else(|| global.and_then(|remote| remote.url.as_deref()))
+        {
             Some(raw) => {
                 let (url, transport) = validate_remote_url(raw)?;
                 (Some(url), transport)
             }
             None => (None, RemoteTransport::AnonymousHttps),
         };
-        let (publisher_key, key_id) = match global.publisher_key.as_deref() {
-            Some(raw) => {
-                let key = normalize_remote_publisher_key(raw)?;
-                let id = remote_key_id(&key)?;
-                (Some(key), Some(id))
-            }
-            None => (None, None),
+        let (publisher_key, publisher_key_fingerprint, publisher_key_fingerprints) =
+            resolve_remote_anchor(&env, global)?;
+        let min_sequence = match env.min_sequence {
+            Some(sequence) => Some(sequence),
+            None => global.and_then(|remote| remote.min_sequence),
         };
-        if url.is_some() && publisher_key.is_none() {
-            bail!(
-                "`[remote] url` requires `publisher_key`; readers must pin the \
-                 publisher identity from a trusted CI/admin channel"
-            );
-        }
+        let has_anchor = publisher_key.is_some()
+            || publisher_key_fingerprint.is_some()
+            || !publisher_key_fingerprints.is_empty();
+        let key_id = match publisher_key.as_deref() {
+            Some(key) => Some(remote_key_id(key)?),
+            None => None,
+        };
         let region = if transport == RemoteTransport::S3 {
             aws_region()
         } else {
             None
         };
+        let source = if env.is_empty() {
+            Source::Global
+        } else {
+            Source::Env
+        };
         Ok(RemotePolicy {
             tier,
             tier_source,
-            enabled: url.is_some(),
+            source,
+            // A URL without an anchor is a first-use setup target, not a
+            // trusted reader: exec/store fetch skip it and print a hint.
+            enabled: url.is_some() && has_anchor,
             url,
             publisher_key,
+            publisher_key_fingerprint,
+            publisher_key_fingerprints,
+            min_sequence,
             key_id,
             cache,
             transport,
@@ -566,19 +610,36 @@ impl Settings {
         })
     }
 
-    /// The publisher key id from the global `[remote]` table, even when the
-    /// merged policy is rejected (for example a project set a forbidden
-    /// field). Restore still has to reject units imported under an untrusted
-    /// key, so losing the pin must not silently disable that filter.
-    pub fn global_remote_key_id(&self) -> Result<Option<String>> {
-        let Some(global) = self.global.as_ref().and_then(|file| file.remote.as_ref()) else {
+    /// The effective publisher trust anchors, even when the merged policy is
+    /// rejected (for example a project set a forbidden field). Environment
+    /// pins win as they do in `remote()`. Restore still has to reject units
+    /// imported under an untrusted key, so losing the pin must not silently
+    /// disable that filter, and it must not fall back to a less-trusted pin.
+    pub fn global_remote_pin(&self) -> Result<Option<RemotePolicy>> {
+        let global = self.global.as_ref().and_then(|file| file.remote.as_ref());
+        let env = remote_env()?;
+        let (publisher_key, publisher_key_fingerprint, publisher_key_fingerprints) =
+            resolve_remote_anchor(&env, global)?;
+        if publisher_key.is_none()
+            && publisher_key_fingerprint.is_none()
+            && publisher_key_fingerprints.is_empty()
+        {
             return Ok(None);
+        }
+        let key_id = match publisher_key.as_deref() {
+            Some(key) => Some(remote_key_id(key)?),
+            None => None,
         };
-        let Some(raw) = global.publisher_key.as_deref() else {
-            return Ok(None);
-        };
-        let key = normalize_remote_publisher_key(raw)?;
-        Ok(Some(remote_key_id(&key)?))
+        Ok(Some(RemotePolicy {
+            publisher_key,
+            publisher_key_fingerprint,
+            publisher_key_fingerprints,
+            min_sequence: env
+                .min_sequence
+                .or_else(|| global.and_then(|remote| remote.min_sequence)),
+            key_id,
+            ..RemotePolicy::pin_only()
+        }))
     }
 
     /// Global-only local work root. A project file cannot redirect job dirs:
@@ -969,6 +1030,214 @@ pub fn remote_key_id(public_key: &str) -> Result<String> {
     Ok(format!("ed25519:{}", crate::util::hex_encode(&digest[..8])))
 }
 
+/// 128-bit reader pin derived from a full Ed25519 public key: `ed25519:` + the
+/// first 16 bytes of SHA-256. This is the only accepted pin length.
+pub fn remote_key_fingerprint(public_key: &str) -> Result<String> {
+    let bytes = decode_key_hex(public_key, "public key")?;
+    let digest = Sha256::digest(bytes);
+    Ok(format!(
+        "ed25519:{}",
+        crate::util::hex_encode(&digest[..16])
+    ))
+}
+
+/// Normalize a fingerprint pin to `ed25519:` + 32 lowercase hex. The 16-hex
+/// display id is rejected: 64 bits are too short for a trust anchor.
+fn normalize_remote_publisher_fingerprint(raw: &str) -> Result<String> {
+    let raw = validate_remote_text(raw, "publisher_key_fingerprint", MAX_REMOTE_KEY_BYTES)?;
+    let hex = strip_scheme(&raw, "ed25519:").unwrap_or(&raw);
+    ensure!(
+        hex.len() != 16,
+        "`[remote] publisher_key_fingerprint` is a 16-hex display id; pin the 32-hex fingerprint"
+    );
+    ensure!(
+        hex.len() == 32 && hex.bytes().all(|byte| byte.is_ascii_hexdigit()),
+        "`[remote] publisher_key_fingerprint` must be 32 hex characters (128 bits), \
+         optionally prefixed with `ed25519:`"
+    );
+    Ok(format!("ed25519:{}", hex.to_ascii_lowercase()))
+}
+
+/// Environment overrides for one-shot readers. Names are fixed; an unset or
+/// empty variable is ignored so CI can pass empty repository variables.
+#[derive(Debug, Default)]
+struct RemoteEnv {
+    url: Option<String>,
+    key: Option<String>,
+    key_file: Option<PathBuf>,
+    fingerprint: Option<String>,
+    min_sequence: Option<u64>,
+}
+
+impl RemoteEnv {
+    fn is_empty(&self) -> bool {
+        self.url.is_none()
+            && self.key.is_none()
+            && self.key_file.is_none()
+            && self.fingerprint.is_none()
+            && self.min_sequence.is_none()
+    }
+}
+
+#[cfg(test)]
+thread_local! {
+    /// Tests inject overrides here instead of mutating the process
+    /// environment, which is unsafe while other threads read it.
+    static TEST_ENV: std::cell::RefCell<
+        Option<std::collections::HashMap<String, std::ffi::OsString>>,
+    > = const { std::cell::RefCell::new(None) };
+}
+
+fn env_os(name: &str) -> Option<std::ffi::OsString> {
+    #[cfg(test)]
+    if let Some(value) =
+        TEST_ENV.with(|env| env.borrow().as_ref().and_then(|env| env.get(name).cloned()))
+    {
+        return Some(value);
+    }
+    #[cfg(test)]
+    if TEST_ENV.with(|env| env.borrow().is_some()) {
+        return None;
+    }
+    std::env::var_os(name)
+}
+
+fn env_override(name: &str) -> Result<Option<String>> {
+    let Some(value) = env_os(name) else {
+        return Ok(None);
+    };
+    let value = value
+        .into_string()
+        .map_err(|_| anyhow::anyhow!("`{name}` must be valid UTF-8"))?;
+    Ok(Some(value.trim().to_string()).filter(|value| !value.is_empty()))
+}
+
+fn remote_env() -> Result<RemoteEnv> {
+    let key = env_override("EPICENTER_REMOTE_KEY")?;
+    // A path is native, never text: a non-UTF-8 path is still a valid file.
+    let key_file = env_os("EPICENTER_REMOTE_KEY_FILE")
+        .filter(|value| !value.is_empty())
+        .map(PathBuf::from);
+    ensure!(
+        !(key.is_some() && key_file.is_some()),
+        "`EPICENTER_REMOTE_KEY` and `EPICENTER_REMOTE_KEY_FILE` are both set; \
+         choose one full-key pin source"
+    );
+    let min_sequence = match env_override("EPICENTER_REMOTE_MIN_SEQUENCE")? {
+        Some(raw) => Some(
+            raw.parse::<u64>()
+                .context("`EPICENTER_REMOTE_MIN_SEQUENCE` must be an unsigned decimal")?,
+        ),
+        None => None,
+    };
+    Ok(RemoteEnv {
+        url: env_override("EPICENTER_REMOTE_URL")?,
+        key,
+        key_file,
+        fingerprint: env_override("EPICENTER_REMOTE_KEY_FINGERPRINT")?,
+        min_sequence,
+    })
+}
+
+/// Read a reader public-key pin from `EPICENTER_REMOTE_KEY_FILE`. The value is
+/// a full public key, never a seed, and a symlink/reparse file is refused.
+fn read_remote_key_file(path: &Path) -> Result<String> {
+    let text = crate::util::read_small_text(path, MAX_REMOTE_KEY_BYTES as u64)
+        .with_context(|| format!("reading EPICENTER_REMOTE_KEY_FILE {}", path.display()))?;
+    normalize_remote_publisher_key(&text)
+        .with_context(|| format!("EPICENTER_REMOTE_KEY_FILE {}", path.display()))
+}
+
+/// Resolve the trust anchors. Environment pins replace the global anchor group
+/// as a whole; within one group a full key and fingerprint(s) must agree.
+fn resolve_remote_anchor(
+    env: &RemoteEnv,
+    global: Option<&RemoteFileConfig>,
+) -> Result<(Option<String>, Option<String>, Vec<String>)> {
+    let (raw_key, raw_key_file, raw_single, raw_list): (
+        Option<String>,
+        Option<PathBuf>,
+        Option<String>,
+        Vec<String>,
+    ) = if env.key.is_some() || env.key_file.is_some() || env.fingerprint.is_some() {
+        (
+            env.key.clone(),
+            env.key_file.clone(),
+            env.fingerprint.clone(),
+            Vec::new(),
+        )
+    } else {
+        let Some(global) = global else {
+            return Ok((None, None, Vec::new()));
+        };
+        (
+            global.publisher_key.clone(),
+            None,
+            global.publisher_key_fingerprint.clone(),
+            global.publisher_key_fingerprints.clone(),
+        )
+    };
+
+    let publisher_key = match (raw_key, raw_key_file) {
+        (Some(raw), _) => Some(normalize_remote_publisher_key(&raw)?),
+        (None, Some(path)) => Some(read_remote_key_file(&path)?),
+        (None, None) => None,
+    };
+    let single = raw_single
+        .as_deref()
+        .map(normalize_remote_publisher_fingerprint)
+        .transpose()?;
+    let mut list = raw_list
+        .iter()
+        .map(|raw| normalize_remote_publisher_fingerprint(raw))
+        .collect::<Result<Vec<_>>>()?;
+    if let Some(single) = &single
+        && !list.is_empty()
+        && !list.iter().any(|fingerprint| fingerprint == single)
+    {
+        bail!(
+            "`[remote] publisher_key_fingerprint` is not listed in \
+             `publisher_key_fingerprints`; remove the conflict or add the fingerprint"
+        );
+    }
+    if list.is_empty()
+        && let Some(single) = &single
+    {
+        list.push(single.clone());
+    }
+    if let Some(key) = publisher_key.as_deref()
+        && !list.is_empty()
+    {
+        let derived = remote_key_fingerprint(key)?;
+        ensure!(
+            list.len() == 1 && list[0] == derived,
+            "`[remote] publisher_key` is a full-key pin; use it alone or replace it with a \
+             `publisher_key_fingerprints` rotation list"
+        );
+    }
+    Ok((publisher_key, single, list))
+}
+
+/// True when a reader trust anchor comes from the process environment.
+/// Setup must not bootstrap a global pin while such an override is active.
+pub fn environment_remote_pin() -> Result<bool> {
+    let env = remote_env()?;
+    Ok(env.key.is_some() || env.key_file.is_some() || env.fingerprint.is_some())
+}
+
+/// The endpoint supplied by `EPICENTER_REMOTE_URL`, if any. Setup resolves it
+/// for validation while an environment pin governs the shell, but never writes
+/// it to the global policy file.
+pub fn environment_remote_url() -> Result<Option<String>> {
+    Ok(remote_env()?.url)
+}
+
+/// Validate a parsed `[remote]` table with the same anchor rules the reader
+/// applies, without loading the whole settings file.
+pub fn validate_remote_anchor(remote: &RemoteFileConfig) -> Result<()> {
+    resolve_remote_anchor(&RemoteEnv::default(), Some(remote)).map(|_| ())
+}
+
 pub fn aws_region() -> Option<String> {
     ["AWS_REGION", "AWS_DEFAULT_REGION"]
         .iter()
@@ -1189,13 +1458,73 @@ mod tests {
         std::fs::write(path, text).unwrap();
     }
 
-    fn test_public_key() -> String {
-        let key = ed25519_dalek::SigningKey::from_bytes(&[7u8; 32]);
+    fn public_key_from_seed(seed: u8) -> String {
+        let key = ed25519_dalek::SigningKey::from_bytes(&[seed; 32]);
         key.verifying_key()
             .to_bytes()
             .iter()
             .map(|byte| format!("{byte:02x}"))
             .collect()
+    }
+
+    fn test_public_key() -> String {
+        public_key_from_seed(7)
+    }
+
+    /// Serializes tests that read or write the remote environment. Every test
+    /// that calls `remote()` or `global_remote_pin()` takes this guard, so
+    /// no test can observe another test's overrides.
+    static ENV_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+    struct EnvGuard {
+        _lock: std::sync::MutexGuard<'static, ()>,
+        previous: Option<std::collections::HashMap<String, std::ffi::OsString>>,
+    }
+
+    impl EnvGuard {
+        fn new() -> Self {
+            let lock = ENV_LOCK.lock().unwrap_or_else(|err| err.into_inner());
+            // An isolated map, not the process environment: a shell seed must
+            // not leak in and other threads must not observe the overrides.
+            let previous = TEST_ENV.with(|env| env.replace(Some(std::collections::HashMap::new())));
+            Self {
+                _lock: lock,
+                previous,
+            }
+        }
+
+        fn set(&self, name: &str, value: &str) {
+            self.set_os(name, value.into());
+        }
+
+        fn set_os(&self, name: &str, value: std::ffi::OsString) {
+            TEST_ENV.with(|env| {
+                if let Some(env) = env.borrow_mut().as_mut() {
+                    env.insert(name.to_string(), value);
+                }
+            });
+        }
+
+        fn remove(&self, name: &str) {
+            TEST_ENV.with(|env| {
+                if let Some(env) = env.borrow_mut().as_mut() {
+                    env.remove(name);
+                }
+            });
+        }
+    }
+
+    impl Drop for EnvGuard {
+        fn drop(&mut self) {
+            TEST_ENV.with(|env| *env.borrow_mut() = self.previous.take());
+        }
+    }
+
+    fn test_global(contents: &str) -> (tempfile::TempDir, std::path::PathBuf) {
+        let dir = tempfile::tempdir().unwrap();
+        let global = dir.path().join("global.toml");
+        write(&global, contents);
+        (dir, global)
     }
 
     #[test]
@@ -1267,6 +1596,7 @@ mod tests {
 
     #[test]
     fn remote_policy_parses_the_minimal_nested_table() {
+        let _env = EnvGuard::new();
         let dir = tempfile::tempdir().unwrap();
         let global = dir.path().join("global.toml");
         let publisher_key = test_public_key();
@@ -1317,6 +1647,7 @@ mod tests {
 
     #[test]
     fn project_remote_may_only_tighten_a_global_full_tier() {
+        let _env = EnvGuard::new();
         let dir = tempfile::tempdir().unwrap();
         let global = dir.path().join("global.toml");
         write(&global, "[remote]\ntier = \"full\"\n");
@@ -1349,6 +1680,7 @@ mod tests {
 
     #[test]
     fn remote_defaults_are_disabled_and_validated() {
+        let _env = EnvGuard::new();
         let dir = tempfile::tempdir().unwrap();
         let global = dir.path().join("global.toml");
         write(&global, "");
@@ -1378,9 +1710,11 @@ mod tests {
 
         write(&global, "[remote]\nurl = \"s3://bucket/prefix\"\n");
         let settings = Settings::load_at(dir.path(), Some(&global)).unwrap();
+        let remote = settings.remote().unwrap();
+        assert_eq!(remote.url.as_deref(), Some("s3://bucket/prefix"));
         assert!(
-            settings.remote().is_err(),
-            "a remote URL requires a pinned publisher key"
+            !remote.enabled,
+            "a URL without a pin is a first-use setup target, not a trusted reader"
         );
 
         write(
@@ -1754,5 +2088,432 @@ mod tests {
         write(&global, "preset = \"turbo\"\n");
         let err = Settings::load_at(dir.path(), Some(&global)).unwrap_err();
         assert!(err.to_string().contains("global.toml"), "{err:#}");
+    }
+
+    #[test]
+    fn remote_fingerprint_pin_normalizes_and_derives() {
+        let _env = EnvGuard::new();
+        let key = test_public_key();
+        let fingerprint = remote_key_fingerprint(&key).unwrap();
+        assert!(fingerprint.starts_with("ed25519:"));
+        assert_eq!(fingerprint.len(), "ed25519:".len() + 32);
+        assert_eq!(remote_key_id(&key).unwrap().len(), "ed25519:".len() + 16);
+
+        let bare = fingerprint.strip_prefix("ed25519:").unwrap();
+        let (dir, global) = test_global(&format!(
+            "[remote]\nurl = \"https://cache.example/root\"\n\
+             publisher_key_fingerprint = \"{bare}\"\n"
+        ));
+        let remote = Settings::load_at(dir.path(), Some(&global))
+            .unwrap()
+            .remote()
+            .unwrap();
+        assert!(remote.enabled);
+        assert_eq!(
+            remote.publisher_key_fingerprint.as_deref(),
+            Some(fingerprint.as_str())
+        );
+        assert_eq!(remote.publisher_key_fingerprints, vec![fingerprint.clone()]);
+        assert!(remote.publisher_key.is_none());
+        assert!(remote.key_id.is_none());
+        assert_eq!(remote.source, Source::Global);
+
+        let upper = format!("ED25519:{}", bare.to_ascii_uppercase());
+        write(
+            &global,
+            &format!(
+                "[remote]\nurl = \"https://cache.example/root\"\n\
+                 publisher_key_fingerprint = \"{upper}\"\n"
+            ),
+        );
+        let remote = Settings::load_at(dir.path(), Some(&global))
+            .unwrap()
+            .remote()
+            .unwrap();
+        assert_eq!(
+            remote.publisher_key_fingerprint.as_deref(),
+            Some(fingerprint.as_str())
+        );
+    }
+
+    #[test]
+    fn global_remote_pin_keeps_a_fingerprint_only_anchor() {
+        let _env = EnvGuard::new();
+        let key = test_public_key();
+        let fingerprint = remote_key_fingerprint(&key).unwrap();
+        let (dir, global) = test_global(&format!(
+            "[remote]\nurl = \"https://cache.example/root\"\n\
+             publisher_key_fingerprint = \"{fingerprint}\"\n\
+             min_sequence = 7\n"
+        ));
+        write(
+            &dir.path().join(FILE_NAME),
+            "[remote]\nurl = \"https://project.example/root\"\n",
+        );
+        let settings = Settings::load_at(dir.path(), Some(&global)).unwrap();
+        assert!(settings.remote().is_err());
+        let pin = settings.global_remote_pin().unwrap().expect("global pin");
+        assert!(pin.publisher_key.is_none());
+        assert!(
+            pin.key_id.is_none(),
+            "a fingerprint pin must not fabricate a key id"
+        );
+        assert_eq!(
+            pin.publisher_key_fingerprint.as_deref(),
+            Some(fingerprint.as_str())
+        );
+        assert_eq!(pin.publisher_key_fingerprints, vec![fingerprint]);
+        assert_eq!(pin.min_sequence, Some(7));
+        assert!(!pin.enabled);
+    }
+
+    #[test]
+    fn remote_fingerprint_pin_rejects_short_and_wrong_length() {
+        let _env = EnvGuard::new();
+        let (dir, global) = test_global("");
+        for bad in [
+            "0123456789abcdef",
+            "0123456789abcdef0123456789abcdef01234567",
+            "zz",
+        ] {
+            write(
+                &global,
+                &format!("[remote]\npublisher_key_fingerprint = \"{bad}\"\n"),
+            );
+            let err = Settings::load_at(dir.path(), Some(&global))
+                .unwrap()
+                .remote()
+                .unwrap_err();
+            let text = err.to_string();
+            assert!(
+                text.contains("display id") || text.contains("32 hex"),
+                "{bad}: {text}"
+            );
+        }
+    }
+
+    #[test]
+    fn project_cannot_set_remote_anchors_or_floor() {
+        let _env = EnvGuard::new();
+        let key = test_public_key();
+        let fingerprint = remote_key_fingerprint(&key).unwrap();
+        let snippets = [
+            "url = \"https://evil.example/root\"".to_string(),
+            format!("publisher_key = \"{key}\""),
+            format!("publisher_key_fingerprint = \"{fingerprint}\""),
+            format!("publisher_key_fingerprints = [\"{fingerprint}\"]"),
+            "min_sequence = 3".to_string(),
+        ];
+        for snippet in snippets {
+            let dir = tempfile::tempdir().unwrap();
+            let global = dir.path().join("global.toml");
+            write(&global, "[remote]\ntier = \"libraries\"\n");
+            write(
+                &dir.path().join(FILE_NAME),
+                &format!("[remote]\n{snippet}\n"),
+            );
+            let err = Settings::load_at(dir.path(), Some(&global))
+                .unwrap()
+                .remote()
+                .unwrap_err();
+            assert!(err.to_string().contains("global"), "{snippet}: {err}");
+        }
+    }
+
+    #[test]
+    fn remote_pins_must_be_consistent() {
+        let _env = EnvGuard::new();
+        let key = test_public_key();
+        let other = public_key_from_seed(9);
+        let fingerprint = remote_key_fingerprint(&key).unwrap();
+        let other_fingerprint = remote_key_fingerprint(&other).unwrap();
+        let bare = fingerprint.strip_prefix("ed25519:").unwrap();
+        let (dir, global) = test_global("");
+
+        write(
+            &global,
+            &format!(
+                "[remote]\nurl = \"https://cache.example/root\"\n\
+                 publisher_key_fingerprint = \"{fingerprint}\"\n\
+                 publisher_key_fingerprints = [\"{other_fingerprint}\"]\n"
+            ),
+        );
+        let err = Settings::load_at(dir.path(), Some(&global))
+            .unwrap()
+            .remote()
+            .unwrap_err();
+        assert!(err.to_string().contains("not listed"), "{err}");
+
+        write(
+            &global,
+            &format!(
+                "[remote]\nurl = \"https://cache.example/root\"\n\
+                 publisher_key_fingerprint = \"{fingerprint}\"\n\
+                 publisher_key_fingerprints = [\"{other_fingerprint}\", \"{fingerprint}\"]\n"
+            ),
+        );
+        let remote = Settings::load_at(dir.path(), Some(&global))
+            .unwrap()
+            .remote()
+            .unwrap();
+        assert_eq!(
+            remote.publisher_key_fingerprint.as_deref(),
+            Some(fingerprint.as_str())
+        );
+        assert_eq!(remote.publisher_key_fingerprints.len(), 2);
+
+        write(
+            &global,
+            &format!(
+                "[remote]\nurl = \"https://cache.example/root\"\n\
+                 publisher_key_fingerprints = [\"{fingerprint}\", \"{other_fingerprint}\"]\n"
+            ),
+        );
+        let remote = Settings::load_at(dir.path(), Some(&global))
+            .unwrap()
+            .remote()
+            .unwrap();
+        assert!(remote.publisher_key_fingerprint.is_none());
+        assert_eq!(remote.publisher_key_fingerprints.len(), 2);
+
+        write(
+            &global,
+            &format!(
+                "[remote]\nurl = \"https://cache.example/root\"\n\
+                 publisher_key = \"{key}\"\n\
+                 publisher_key_fingerprint = \"{other_fingerprint}\"\n"
+            ),
+        );
+        let err = Settings::load_at(dir.path(), Some(&global))
+            .unwrap()
+            .remote()
+            .unwrap_err();
+        assert!(err.to_string().contains("full-key pin"), "{err}");
+
+        write(
+            &global,
+            &format!(
+                "[remote]\nurl = \"https://cache.example/root\"\n\
+                 publisher_key = \"{key}\"\n\
+                 publisher_key_fingerprints = [\"{fingerprint}\", \"{other_fingerprint}\"]\n"
+            ),
+        );
+        let err = Settings::load_at(dir.path(), Some(&global))
+            .unwrap()
+            .remote()
+            .unwrap_err();
+        assert!(err.to_string().contains("full-key pin"), "{err}");
+
+        write(
+            &global,
+            &format!(
+                "[remote]\nurl = \"https://cache.example/root\"\n\
+                 publisher_key = \"{key}\"\n\
+                 publisher_key_fingerprint = \"{bare}\"\n"
+            ),
+        );
+        let remote = Settings::load_at(dir.path(), Some(&global))
+            .unwrap()
+            .remote()
+            .unwrap();
+        assert_eq!(
+            remote.key_id.as_deref(),
+            Some(remote_key_id(&key).unwrap().as_str())
+        );
+    }
+
+    #[test]
+    fn rejected_project_policy_keeps_the_environment_pin() -> Result<()> {
+        let env = EnvGuard::new();
+        let global_key = test_public_key();
+        let env_key = public_key_from_seed(11);
+        let env_fingerprint = remote_key_fingerprint(&env_key)?;
+        let (dir, global) = test_global(&format!(
+            "[remote]\nurl = \"https://global.example/root\"\n\
+             publisher_key = \"{global_key}\"\n"
+        ));
+        write(
+            &dir.path().join(FILE_NAME),
+            "[remote]\nurl = \"https://project.example/root\"\n",
+        );
+        env.set("EPICENTER_REMOTE_KEY_FINGERPRINT", &env_fingerprint);
+        let settings = Settings::load_at(dir.path(), Some(&global))?;
+        assert!(settings.remote().is_err(), "the project field is forbidden");
+        let pin = settings
+            .global_remote_pin()?
+            .expect("an environment pin survives the rejected policy");
+        assert!(pin.publisher_key.is_none());
+        assert_eq!(
+            pin.publisher_key_fingerprints,
+            vec![env_fingerprint],
+            "restore must use the environment pin, not the global key"
+        );
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn non_utf8_min_sequence_is_rejected() {
+        use std::os::unix::ffi::OsStringExt;
+        let env = EnvGuard::new();
+        let key = test_public_key();
+        let (dir, global) = test_global(&format!(
+            "[remote]\nurl = \"https://cache.example/root\"\n\
+             publisher_key = \"{key}\"\n"
+        ));
+        env.set_os(
+            "EPICENTER_REMOTE_MIN_SEQUENCE",
+            std::ffi::OsString::from_vec(vec![0xff]),
+        );
+        let err = Settings::load_at(dir.path(), Some(&global))
+            .unwrap()
+            .remote()
+            .unwrap_err();
+        assert!(format!("{err:#}").contains("UTF-8"), "{err:#}");
+    }
+
+    #[test]
+    fn anchor_validation_accepts_case_and_rejects_bad_lists() {
+        let key = test_public_key();
+        let fingerprint = remote_key_fingerprint(&key).unwrap();
+        let upper = format!("ED25519:{}", fingerprint[8..].to_ascii_uppercase());
+        let remote: RemoteFileConfig = toml::from_str(&format!(
+            "url = \"https://cache.example/root\"\npublisher_key_fingerprint = \"{upper}\"\n"
+        ))
+        .unwrap();
+        assert!(validate_remote_anchor(&remote).is_ok());
+
+        let remote: RemoteFileConfig = toml::from_str(
+            "url = \"https://cache.example/root\"\npublisher_key_fingerprints = [\"bad\"]\n",
+        )
+        .unwrap();
+        assert!(validate_remote_anchor(&remote).is_err());
+    }
+
+    #[test]
+    fn remote_env_overrides_files_and_tracks_source() {
+        let env = EnvGuard::new();
+        let key = test_public_key();
+        let env_key = public_key_from_seed(9);
+        let (dir, global) = test_global(&format!(
+            "[remote]\nurl = \"https://global.example/root\"\n\
+             publisher_key = \"{key}\"\nmin_sequence = 5\n"
+        ));
+        env.set("EPICENTER_REMOTE_URL", "https://env.example/root");
+        env.set("EPICENTER_REMOTE_KEY", &env_key);
+        env.set("EPICENTER_REMOTE_MIN_SEQUENCE", "9");
+        let remote = Settings::load_at(dir.path(), Some(&global))
+            .unwrap()
+            .remote()
+            .unwrap();
+        assert_eq!(remote.url.as_deref(), Some("https://env.example/root"));
+        assert_eq!(remote.publisher_key.as_deref(), Some(env_key.as_str()));
+        assert_eq!(
+            remote.key_id.as_deref(),
+            Some(remote_key_id(&env_key).unwrap().as_str())
+        );
+        assert_eq!(remote.min_sequence, Some(9));
+        assert_eq!(remote.source, Source::Env);
+        assert!(remote.enabled);
+
+        // A fingerprint override replaces the whole global anchor group.
+        let fingerprint = remote_key_fingerprint(&env_key).unwrap();
+        env.set("EPICENTER_REMOTE_KEY_FINGERPRINT", &fingerprint);
+        env.remove("EPICENTER_REMOTE_KEY");
+        let remote = Settings::load_at(dir.path(), Some(&global))
+            .unwrap()
+            .remote()
+            .unwrap();
+        assert!(remote.publisher_key.is_none());
+        assert_eq!(
+            remote.publisher_key_fingerprint.as_deref(),
+            Some(fingerprint.as_str())
+        );
+        assert_eq!(remote.publisher_key_fingerprints, vec![fingerprint]);
+    }
+
+    #[test]
+    fn remote_env_url_without_pin_is_not_trusted() {
+        let env = EnvGuard::new();
+        env.set("EPICENTER_REMOTE_URL", "https://env.example/root");
+        let (dir, global) = test_global("");
+        let remote = Settings::load_at(dir.path(), Some(&global))
+            .unwrap()
+            .remote()
+            .unwrap();
+        assert_eq!(remote.url.as_deref(), Some("https://env.example/root"));
+        assert!(!remote.enabled);
+        assert_eq!(remote.source, Source::Env);
+        assert!(remote.publisher_key_fingerprints.is_empty());
+    }
+
+    #[test]
+    fn environment_remote_url_is_available_for_setup_validation() {
+        let env = EnvGuard::new();
+        env.set("EPICENTER_REMOTE_URL", "  https://env.example/root  ");
+        assert_eq!(
+            environment_remote_url().unwrap().as_deref(),
+            Some("https://env.example/root")
+        );
+        env.remove("EPICENTER_REMOTE_URL");
+        assert!(environment_remote_url().unwrap().is_none());
+    }
+
+    #[test]
+    fn remote_env_key_file_reads_a_public_key() {
+        let env = EnvGuard::new();
+        let key = test_public_key();
+        let (dir, global) = test_global("");
+        let key_file = dir.path().join("publisher.pub");
+        write(&key_file, &format!("{key}\n"));
+        env.set("EPICENTER_REMOTE_URL", "https://cache.example/root");
+        env.set("EPICENTER_REMOTE_KEY_FILE", &key_file.to_string_lossy());
+        let remote = Settings::load_at(dir.path(), Some(&global))
+            .unwrap()
+            .remote()
+            .unwrap();
+        assert_eq!(remote.publisher_key.as_deref(), Some(key.as_str()));
+        assert!(remote.enabled);
+
+        env.set("EPICENTER_REMOTE_KEY", &key);
+        let err = Settings::load_at(dir.path(), Some(&global))
+            .unwrap()
+            .remote()
+            .unwrap_err();
+        assert!(err.to_string().contains("both"), "{err}");
+
+        env.remove("EPICENTER_REMOTE_KEY");
+        write(&key_file, "nope");
+        let err = Settings::load_at(dir.path(), Some(&global))
+            .unwrap()
+            .remote()
+            .unwrap_err();
+        assert!(
+            err.to_string().contains("EPICENTER_REMOTE_KEY_FILE"),
+            "{err}"
+        );
+    }
+
+    #[test]
+    fn remote_env_min_sequence_is_validated() {
+        let env = EnvGuard::new();
+        let (dir, global) = test_global("");
+        env.set("EPICENTER_REMOTE_MIN_SEQUENCE", "later");
+        let err = Settings::load_at(dir.path(), Some(&global))
+            .unwrap()
+            .remote()
+            .unwrap_err();
+        assert!(
+            err.to_string().contains("EPICENTER_REMOTE_MIN_SEQUENCE"),
+            "{err}"
+        );
+
+        env.set("EPICENTER_REMOTE_MIN_SEQUENCE", "0");
+        let remote = Settings::load_at(dir.path(), Some(&global))
+            .unwrap()
+            .remote()
+            .unwrap();
+        assert_eq!(remote.min_sequence, Some(0));
+        assert_eq!(remote.source, Source::Env);
     }
 }

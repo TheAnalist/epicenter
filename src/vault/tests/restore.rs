@@ -69,6 +69,7 @@ fn restore_falls_back_to_copy_across_filesystems() -> Result<()> {
         false,
         LinkPolicy::Link,
         None,
+        &[],
     )?;
     assert_eq!(report.errors, 0, "{:?}", report);
     let stored = units_dir(store.path(), &parity_key()?)
@@ -270,6 +271,7 @@ fn restore_filters_by_profile() -> Result<()> {
         false,
         LinkPolicy::Copy,
         None,
+        &[],
     )?;
     assert_eq!(debug.units_linked, 1);
     assert!(
@@ -294,6 +296,7 @@ fn restore_filters_by_profile() -> Result<()> {
         false,
         LinkPolicy::Copy,
         None,
+        &[],
     )?;
     assert_eq!(release.units_linked, 1);
     assert!(
@@ -400,6 +403,7 @@ fn restore_can_filter_units_by_layout() -> Result<()> {
         false,
         LinkPolicy::Copy,
         None,
+        &[],
     )?;
     assert_eq!(report.errors, 0);
     assert!(
@@ -603,6 +607,7 @@ fn restore_refuses_units_imported_under_a_revoked_key() -> Result<()> {
     let origin = crate::vault::UnitOrigin {
         endpoint: "https://cache.example/root".into(),
         key_id: "ed25519:0123456789abcdef".into(),
+        fingerprint: None,
     };
     manifest.units[0].origin = Some(origin.clone());
     let total = manifest.units.len();
@@ -621,6 +626,7 @@ fn restore_refuses_units_imported_under_a_revoked_key() -> Result<()> {
         false,
         LinkPolicy::Copy,
         Some(&origin.key_id),
+        &[],
     )?;
     assert_eq!(report.units_revoked, 0);
     assert_eq!(
@@ -641,6 +647,7 @@ fn restore_refuses_units_imported_under_a_revoked_key() -> Result<()> {
         false,
         LinkPolicy::Copy,
         Some("ed25519:ffffffffffffffff"),
+        &[],
     )?;
     assert_eq!(report.units_linked, 0);
     assert_eq!(report.units_revoked, 1);
@@ -664,10 +671,77 @@ fn restore_refuses_units_imported_under_a_revoked_key() -> Result<()> {
         false,
         LinkPolicy::Copy,
         None,
+        &[],
     )?;
     assert_eq!(
         report.units_linked, total,
         "no pin means nothing to compare"
     );
+    Ok(())
+}
+
+#[test]
+fn restore_filters_remote_units_by_fingerprint_provenance() -> Result<()> {
+    let build = tempfile::tempdir()?;
+    let store = tempfile::tempdir()?;
+    synthetic_build_dir(build.path())?;
+    harvest(build.path(), store.path(), None, false)?;
+    let parity = parity_key()?;
+    let mut manifest = load_manifest(store.path(), &parity)?.expect("manifest");
+    assert!(manifest.units.len() >= 2, "the fixture needs two units");
+    let trusted = "ed25519:00112233445566778899aabbccddeeff";
+    manifest.units[0].origin = Some(crate::vault::UnitOrigin {
+        endpoint: "https://cache.example/root".into(),
+        key_id: "ed25519:0123456789abcdef".into(),
+        fingerprint: Some(trusted.into()),
+    });
+    // A remote entry written before fingerprint provenance cannot prove it
+    // belongs to the pin, even when its display id looks familiar.
+    manifest.units[1].origin = Some(crate::vault::UnitOrigin {
+        endpoint: "https://cache.example/root".into(),
+        key_id: "ed25519:0123456789abcdef".into(),
+        fingerprint: None,
+    });
+    let trusted_unit = manifest.units[0].clone();
+    let legacy_unit = manifest.units[1].clone();
+    save_manifest(store.path(), &parity, &manifest)?;
+
+    let view = tempfile::tempdir()?;
+    let report = restore_with(
+        view.path(),
+        store.path(),
+        None,
+        None,
+        None,
+        None,
+        None,
+        false,
+        LinkPolicy::Copy,
+        None,
+        &[trusted.to_string()],
+    )?;
+    assert_eq!(
+        report.units_revoked, 1,
+        "the pre-provenance entry is skipped"
+    );
+    for file in &trusted_unit.files {
+        assert!(
+            view.path()
+                .join(&trusted_unit.profile)
+                .join(&file.dest)
+                .exists(),
+            "the pinned fingerprint seeds its unit"
+        );
+    }
+    for file in &legacy_unit.files {
+        assert!(
+            !view
+                .path()
+                .join(&legacy_unit.profile)
+                .join(&file.dest)
+                .exists(),
+            "a unit without fingerprint provenance is not restored"
+        );
+    }
     Ok(())
 }

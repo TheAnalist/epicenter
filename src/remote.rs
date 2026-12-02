@@ -48,11 +48,12 @@ pub use cas::{
 };
 pub use index::{
     IndexBody, IndexPointer, PublisherMetadata, PublisherReport, SignedIndex, VerifiedIndex,
-    make_index, publisher_report, read_index_tree, verify_body, verify_index, write_index_tree,
+    make_index, normalize_publisher_fingerprint, publisher_fingerprint, publisher_report,
+    read_index_tree, verify_body, verify_index, verify_index_fingerprint, write_index_tree,
 };
 pub use publish::{
-    PublishOutcome, PublishRequest, publish, publisher_public_key, record_publish_state,
-    staged_rotation_public_key,
+    PublishOutcome, PublishRequest, PublisherKeyInfo, external_publisher_key, publish,
+    publisher_key_info, publisher_public_key, record_publish_state, staged_rotation_public_key,
 };
 pub use reader::{FetchReport, FetchRequest, fetch_and_import, preview};
 pub use schema::{
@@ -64,6 +65,7 @@ pub use sink::{ObjectMeta, Precondition, PutOutcome, PutStatus, RemoteSink};
 pub use source::{DirSource, source_for};
 pub use state::{
     IndexStatus, RemoteState, clear_state, load_state, record_state, state_path, status,
+    status_fingerprint,
 };
 pub use transport::{
     CredentialSource, Credentials, Endpoint, FetchedPointer, HttpsEndpoint, HttpsSource,

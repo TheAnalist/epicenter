@@ -46,7 +46,7 @@ fn reader_does_not_import_when_replay_state_cannot_be_recorded() -> Result<()> {
     let reason = report.fallback.as_deref().expect("a fallback reason");
     assert!(reason.contains("lock"), "unexpected reason: {reason}");
     assert!(crate::vault::stored_units(store.path())?.is_empty());
-    assert!(state::load_state_at(state.path(), &policy)?.is_none());
+    assert!(state::load_state_at(state.path(), ENDPOINT, &public_key(&key))?.is_none());
 
     // Removing only the obstruction lets the same request import.
     fs::remove_dir(&lock_path)?;
@@ -130,7 +130,8 @@ fn older_concurrent_fetch_cannot_import_after_newer_sequence_is_accepted() -> Re
                 "older fetch did not reach blob import: {err}"
             ));
         }
-        let accepted = state::record_state_at(state.path(), &policy, &newer_index, now);
+        let accepted =
+            state::record_state_at(state.path(), ENDPOINT, &public_key(&key), &newer_index, now);
         let _ = release_tx.send(());
         let report = handle
             .join()
@@ -149,7 +150,7 @@ fn older_concurrent_fetch_cannot_import_after_newer_sequence_is_accepted() -> Re
     );
     assert!(crate::vault::stored_units(store.path())?.is_empty());
     assert_eq!(
-        state::load_state_at(state.path(), &policy)?
+        state::load_state_at(state.path(), ENDPOINT, &public_key(&key))?
             .expect("accepted sequence")
             .sequence,
         9
@@ -205,7 +206,7 @@ fn reader_keeps_the_watermark_ahead_when_import_fails() -> Result<()> {
     assert!(crate::vault::stored_units(store.path())?.is_empty());
 
     assert_eq!(
-        state::load_state_at(state.path(), &policy)?
+        state::load_state_at(state.path(), ENDPOINT, &public_key(&key))?
             .expect("watermark survives an import failure")
             .sequence,
         8
@@ -214,10 +215,17 @@ fn reader_keeps_the_watermark_ahead_when_import_fails() -> Result<()> {
     let older_body = body_for_local(&key, now, 7, RemoteTier::Libraries, Vec::new(), &local);
     let older_index = make_index(older_body, &key, now)?;
     let mut applied = false;
-    let result = state::with_accepted_state(state.path(), &policy, &older_index, now, || {
-        applied = true;
-        Ok(())
-    });
+    let result = state::with_accepted_state(
+        state.path(),
+        ENDPOINT,
+        &public_key(&key),
+        &older_index,
+        now,
+        || {
+            applied = true;
+            Ok(())
+        },
+    );
     assert!(result.is_err(), "the older sequence must stay rejected");
     assert!(!applied, "rejected content must never run");
     Ok(())
@@ -318,6 +326,7 @@ fn restore_skips_units_imported_under_a_revoked_key() -> Result<()> {
         false,
         crate::settings::LinkPolicy::Copy,
         Some(&pinned),
+        &[],
     )?;
     assert_eq!(first.units_linked, 1);
     assert_eq!(first.units_revoked, 0);
@@ -342,6 +351,7 @@ fn restore_skips_units_imported_under_a_revoked_key() -> Result<()> {
         false,
         crate::settings::LinkPolicy::Copy,
         Some("ed25519:ffffffffffffffff"),
+        &[],
     )?;
     assert_eq!(second.units_linked, 0);
     assert_eq!(second.units_revoked, 1);
@@ -509,6 +519,214 @@ fn reader_rejects_a_tampered_pointer_without_importing() -> Result<()> {
     assert_eq!(report.imported, 0);
     assert!(report.warning.is_some());
     assert!(report.fallback.is_some());
+    assert!(crate::vault::stored_units(store.path())?.is_empty());
+    Ok(())
+}
+
+#[test]
+fn reader_rejects_an_index_below_the_minimum_sequence() -> Result<()> {
+    let cache = tempfile::tempdir()?;
+    let store = tempfile::tempdir()?;
+    let state = tempfile::tempdir()?;
+    let key = signing_key(31);
+    let local = LocalEnvironment::gather()?;
+    let now = now_secs();
+    let public = public_key(&key);
+    let mut policy = policy_at(&public, cache.path());
+    let generation = crate::vault::parity_key()?;
+    let (source, _index) =
+        prepared_source_at(&key, now, 1, RemoteTier::Libraries, &local, |root| {
+            Ok(vec![lib_unit(root)?])
+        })?;
+
+    // A fresh reader has no watermark; the floor alone rejects the replay.
+    policy.min_sequence = Some(5);
+    let rejected = fetch_and_import(&FetchRequest {
+        remote: &policy,
+        source: &DirSource::new(source.path()),
+        store_root: store.path(),
+        state_root: Some(state.path()),
+        packages: None,
+        selector: None,
+        layout: None,
+        profile: None,
+        unit_filter: None,
+        local: Some(&local),
+        generation: Some(&generation),
+        now,
+        dry_run: false,
+    })?;
+    assert_eq!(rejected.imported, 0, "{rejected:?}");
+    assert!(
+        rejected
+            .fallback
+            .as_deref()
+            .is_some_and(|reason| reason.contains("minimum sequence")),
+        "{rejected:?}"
+    );
+    assert!(crate::vault::stored_units(store.path())?.is_empty());
+    assert!(state::load_state_at(state.path(), ENDPOINT, &public)?.is_none());
+
+    // The same index is accepted once it meets the configured floor.
+    policy.min_sequence = Some(1);
+    let accepted = fetch_and_import(&FetchRequest {
+        remote: &policy,
+        source: &DirSource::new(source.path()),
+        store_root: store.path(),
+        state_root: Some(state.path()),
+        packages: None,
+        selector: None,
+        layout: None,
+        profile: None,
+        unit_filter: None,
+        local: Some(&local),
+        generation: Some(&generation),
+        now,
+        dry_run: false,
+    })?;
+    assert_eq!(accepted.imported, 1, "{:?}", accepted.fallback);
+    Ok(())
+}
+
+#[test]
+fn reader_accepts_a_matching_fingerprint_pin() -> Result<()> {
+    let cache = tempfile::tempdir()?;
+    let store = tempfile::tempdir()?;
+    let state = tempfile::tempdir()?;
+    let key = signing_key(32);
+    let local = LocalEnvironment::gather()?;
+    let now = now_secs();
+    let public = public_key(&key);
+    let mut policy = policy_at(&public, cache.path());
+    policy.publisher_key = None;
+    policy.key_id = None;
+    policy.publisher_key_fingerprint = Some(publisher_fingerprint(&public)?);
+    let generation = crate::vault::parity_key()?;
+    let (source, index) = prepared_source(&key, now, RemoteTier::Libraries, &local, |root| {
+        Ok(vec![lib_unit(root)?])
+    })?;
+
+    let report = fetch_and_import(&FetchRequest {
+        remote: &policy,
+        source: &DirSource::new(source.path()),
+        store_root: store.path(),
+        state_root: Some(state.path()),
+        packages: None,
+        selector: None,
+        layout: None,
+        profile: None,
+        unit_filter: None,
+        local: Some(&local),
+        generation: Some(&generation),
+        now,
+        dry_run: false,
+    })?;
+    assert_eq!(report.imported, 1, "{:?}", report.fallback);
+    assert_eq!(report.key_id, index.pointer().key_id);
+    assert_eq!(report.key_id, crate::settings::remote_key_id(&public)?);
+    Ok(())
+}
+
+#[test]
+fn reader_rejects_a_substituted_publisher_key_under_a_fingerprint_pin() -> Result<()> {
+    let cache = tempfile::tempdir()?;
+    let store = tempfile::tempdir()?;
+    let state = tempfile::tempdir()?;
+    let trusted = signing_key(33);
+    let attacker = signing_key(34);
+    let local = LocalEnvironment::gather()?;
+    let now = now_secs();
+    let trusted_public = public_key(&trusted);
+    let mut policy = policy_at(&trusted_public, cache.path());
+    policy.publisher_key = None;
+    policy.key_id = None;
+    policy.publisher_key_fingerprint = Some(publisher_fingerprint(&trusted_public)?);
+    let generation = crate::vault::parity_key()?;
+    // The bucket serves an index signed by a different key; the fingerprint
+    // pin must reject it before the signature is even considered.
+    let (source, _index) =
+        prepared_source(&attacker, now, RemoteTier::Libraries, &local, |root| {
+            Ok(vec![lib_unit(root)?])
+        })?;
+
+    let report = fetch_and_import(&FetchRequest {
+        remote: &policy,
+        source: &DirSource::new(source.path()),
+        store_root: store.path(),
+        state_root: Some(state.path()),
+        packages: None,
+        selector: None,
+        layout: None,
+        profile: None,
+        unit_filter: None,
+        local: Some(&local),
+        generation: Some(&generation),
+        now,
+        dry_run: false,
+    })?;
+    assert_eq!(report.imported, 0, "{report:?}");
+    assert!(
+        report
+            .warning
+            .as_deref()
+            .is_some_and(|warning| warning.contains("fingerprint")),
+        "{report:?}"
+    );
+    assert!(crate::vault::stored_units(store.path())?.is_empty());
+    Ok(())
+}
+
+#[test]
+fn reader_rejects_a_pointer_without_its_public_key_under_a_fingerprint_pin() -> Result<()> {
+    let cache = tempfile::tempdir()?;
+    let store = tempfile::tempdir()?;
+    let state = tempfile::tempdir()?;
+    let key = signing_key(35);
+    let local = LocalEnvironment::gather()?;
+    let now = now_secs();
+    let public = public_key(&key);
+    let mut policy = policy_at(&public, cache.path());
+    policy.publisher_key = None;
+    policy.key_id = None;
+    policy.publisher_key_fingerprint = Some(publisher_fingerprint(&public)?);
+    let generation = crate::vault::parity_key()?;
+    let (source, index) = prepared_source(&key, now, RemoteTier::Libraries, &local, |root| {
+        Ok(vec![lib_unit(root)?])
+    })?;
+
+    // Rewrite the pointer in the pre-embedded-key format: the signature is
+    // valid, but a fingerprint pin has nothing to compare against.
+    let mut pointer = index.pointer().clone();
+    pointer.public_key.clear();
+    pointer.sign(&key)?;
+    fs::write(
+        source.path().join(INDEX_FILE),
+        serde_json::to_vec(&pointer)?,
+    )?;
+
+    let report = fetch_and_import(&FetchRequest {
+        remote: &policy,
+        source: &DirSource::new(source.path()),
+        store_root: store.path(),
+        state_root: Some(state.path()),
+        packages: None,
+        selector: None,
+        layout: None,
+        profile: None,
+        unit_filter: None,
+        local: Some(&local),
+        generation: Some(&generation),
+        now,
+        dry_run: false,
+    })?;
+    assert_eq!(report.imported, 0, "{report:?}");
+    assert!(
+        report
+            .warning
+            .as_deref()
+            .is_some_and(|warning| warning.contains("public key")),
+        "{report:?}"
+    );
     assert!(crate::vault::stored_units(store.path())?.is_empty());
     Ok(())
 }

@@ -10,7 +10,7 @@ use anyhow::{Context, Result, ensure};
 use ed25519_dalek::SigningKey;
 use std::collections::HashSet;
 use std::fs;
-use std::io::Write;
+use std::io::{IsTerminal, Write};
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
@@ -26,6 +26,37 @@ use crate::settings::{self, RemoteTier};
 use crate::vault::{self, StoredUnit};
 
 const MAX_PUBLISHER_KEY_BYTES: u64 = 1024;
+const ENV_KEY_FILE: &str = "EPICENTER_PUBLISHER_KEY_FILE";
+const ENV_KEY: &str = "EPICENTER_PUBLISHER_KEY";
+
+/// Serializes tests that read or mutate publisher environment variables.
+#[cfg(test)]
+static ENV_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+#[cfg(test)]
+pub(crate) fn env_lock() -> std::sync::MutexGuard<'static, ()> {
+    ENV_LOCK.lock().unwrap_or_else(|err| err.into_inner())
+}
+
+#[cfg(test)]
+thread_local! {
+    static TEST_ENV: std::cell::RefCell<
+        Option<std::collections::HashMap<String, std::ffi::OsString>>,
+    > = const { std::cell::RefCell::new(None) };
+}
+
+fn env_os(name: &str) -> Option<std::ffi::OsString> {
+    // Tests see only the map they install, so an ambient publisher seed or
+    // state path can never make a managed-key test take the external path.
+    #[cfg(test)]
+    {
+        TEST_ENV.with(|env| env.borrow().as_ref().and_then(|env| env.get(name).cloned()))
+    }
+    #[cfg(not(test))]
+    {
+        std::env::var_os(name)
+    }
+}
 
 /// Everything one publish invocation needs. Paths are borrowed so the CLI can
 /// keep its argument struct small.
@@ -63,6 +94,15 @@ pub struct PublishRequest<'a> {
     pub publisher_state: Option<&'a Path>,
     pub out_dir: Option<&'a Path>,
     pub lockfile: Option<&'a Path>,
+    /// Explicit 64-hex seed file (CLI `--publisher-key-file`). Highest
+    /// precedence; an external key never reads or writes managed state.
+    pub publisher_key_file: Option<&'a Path>,
+    /// Fingerprint (or full public key) of the key that signed the current
+    /// index. Required, together with `expect_fingerprint`, to rotate an
+    /// external key without the old private key.
+    pub previous_fingerprint: Option<&'a str>,
+    /// Expected fingerprint (or full public key) of the new external key.
+    pub expect_fingerprint: Option<&'a str>,
 }
 
 /// A completed local publish. `uploads` is the P3.6 transport input.
@@ -77,6 +117,13 @@ pub struct PublishOutcome {
     pub skipped_workspace: usize,
     pub skipped_tier: usize,
     pub public_key: String,
+    /// `ed25519:` + 32 hex. Public metadata for the CLI handoff; never the seed.
+    pub fingerprint: String,
+    /// `file`, `environment-file`, `environment`, or `managed`.
+    pub key_source: &'static str,
+    /// True when the key came from an external source; managed rotation does
+    /// not apply and no managed key file was read or written.
+    pub external_key: bool,
     pub identity_created: bool,
     /// A staged `--rotate-key` candidate, promoted only once the remote
     /// pointer confirms the index it signed. `None` for ordinary publishes.
@@ -152,6 +199,7 @@ pub fn publish(request: &PublishRequest<'_>) -> Result<PublishOutcome> {
         out_dir.display(),
         request.store_root.display()
     );
+    reject_seed_inside_staging(request.publisher_key_file, &out_real)?;
 
     let _publish_lock = crate::util::FileLock::acquire(&out_dir.join(".publish.lock"))?;
     let current = match request.current {
@@ -202,16 +250,71 @@ pub fn publish(request: &PublishRequest<'_>) -> Result<PublishOutcome> {
             );
         }
     }
-    let identity = resolve_identity_confirmed(
-        &state_dir,
-        &url,
-        current_key_id,
-        request.expect_key_id,
-        request.rotate_key,
-        request.current.is_some(),
-    )?;
+    let (identity, key_source) = match external_key_source(request.publisher_key_file)? {
+        Some(external) => {
+            ensure!(
+                !request.rotate_key,
+                "`--rotate-key` rotates the managed publisher identity; with an external seed, \
+                 publish with the new key and pass --previous-fingerprint and --expect-fingerprint"
+            );
+            let identity = identity_from_key(external.key, false);
+            validate_expectations(&identity, request)?;
+            match &current {
+                Some(pointer) => match pointer.verify_signature(&identity.public_key) {
+                    Ok(()) => ensure!(
+                        request.previous_fingerprint.is_none(),
+                        "the current remote index is already signed by the configured publisher \
+                         key; remove --previous-fingerprint"
+                    ),
+                    Err(_) => verify_external_rotation(pointer, request, &identity)?,
+                },
+                None => ensure!(
+                    request.previous_fingerprint.is_none(),
+                    "there is no current index to rotate from; remove --previous-fingerprint"
+                ),
+            }
+            (identity, external.source)
+        }
+        None => {
+            ensure!(
+                request.previous_fingerprint.is_none(),
+                "--previous-fingerprint rotates an external publisher key; provide the new key \
+                 with --publisher-key-file, EPICENTER_PUBLISHER_KEY_FILE, or EPICENTER_PUBLISHER_KEY"
+            );
+            if request.rotate_key {
+                ensure!(
+                    request.expect_key_id.is_none() && request.expect_fingerprint.is_none(),
+                    "`--rotate-key` cannot be combined with --expect-key-id or \
+                     --expect-fingerprint; pin the new key after rotation"
+                );
+            }
+            let expected = request
+                .expect_key_id
+                .map(|raw| KeyAnchor::parse(raw, "--expect-key-id"))
+                .transpose()?;
+            let allow_create = !request.rotate_key
+                && current.is_none()
+                && previous.is_none()
+                && expected.is_none()
+                && request.expect_fingerprint.is_none()
+                && !ci_environment()
+                && interactive();
+            let identity = resolve_identity_with(
+                &state_dir,
+                &url,
+                current_key_id,
+                expected.as_ref().and_then(KeyAnchor::key_id).as_deref(),
+                request.rotate_key,
+                request.current.is_some(),
+                allow_create,
+            )?;
+            validate_expectations(&identity, request)?;
+            (identity, "managed")
+        }
+    };
     let rotation = identity.rotation.clone();
-    if let Some(pointer) = &current
+    if key_source == "managed"
+        && let Some(pointer) = &current
         && !request.rotate_key
     {
         pointer
@@ -303,6 +406,7 @@ pub fn publish(request: &PublishRequest<'_>) -> Result<PublishOutcome> {
         .iter()
         .filter(|upload| upload.key.starts_with("blobs/"))
         .count();
+    let fingerprint = super::publisher_fingerprint(&identity.public_key)?;
 
     Ok(PublishOutcome {
         url,
@@ -315,6 +419,9 @@ pub fn publish(request: &PublishRequest<'_>) -> Result<PublishOutcome> {
         skipped_workspace: selection.skipped_workspace,
         skipped_tier: selection.skipped_tier,
         public_key: identity.public_key,
+        fingerprint,
+        key_source,
+        external_key: key_source != "managed",
         identity_created: identity.created,
         rotation,
         publisher_state: state_dir,
@@ -343,12 +450,215 @@ fn publisher_state_dir(explicit: Option<&Path>) -> Result<PathBuf> {
     if let Some(path) = explicit {
         return Ok(path.to_path_buf());
     }
-    if let Some(path) = std::env::var_os("EPICENTER_PUBLISHER_STATE")
+    if let Some(path) = env_os("EPICENTER_PUBLISHER_STATE")
         && !path.is_empty()
     {
         return Ok(PathBuf::from(path));
     }
     Ok(crate::paths::state_dir()?.join("publisher"))
+}
+
+struct ExternalKey {
+    key: SigningKey,
+    source: &'static str,
+}
+
+/// The publisher seed precedence above managed state: explicit file, then
+/// `EPICENTER_PUBLISHER_KEY_FILE`, then `EPICENTER_PUBLISHER_KEY`. An external
+/// source is authoritative and never reads or writes the managed key file.
+fn external_key_source(explicit: Option<&Path>) -> Result<Option<ExternalKey>> {
+    if let Some(path) = explicit {
+        return Ok(Some(ExternalKey {
+            key: seed_from_file(path, "--publisher-key-file")?,
+            source: "file",
+        }));
+    }
+    if let Some(path) = env_os(ENV_KEY_FILE).filter(|value| !value.is_empty()) {
+        let path = PathBuf::from(path);
+        return Ok(Some(ExternalKey {
+            key: seed_from_file(&path, ENV_KEY_FILE)?,
+            source: "environment-file",
+        }));
+    }
+    if let Some(value) = env_os(ENV_KEY).filter(|value| !value.is_empty()) {
+        return Ok(Some(ExternalKey {
+            key: parse_seed(&value.to_string_lossy(), ENV_KEY)?,
+            source: "environment",
+        }));
+    }
+    Ok(None)
+}
+
+/// Staging replaces `publisher.json`; a seed file living there would be
+/// overwritten by the public report, so refuse it before writing anything.
+fn reject_seed_inside_staging(explicit: Option<&Path>, out_real: &Path) -> Result<()> {
+    let seed = explicit.map(PathBuf::from).or_else(|| {
+        env_os(ENV_KEY_FILE)
+            .filter(|value| !value.is_empty())
+            .map(PathBuf::from)
+    });
+    let Some(seed) = seed else {
+        return Ok(());
+    };
+    let resolved = fs::canonicalize(&seed).unwrap_or_else(|_| seed.clone());
+    ensure!(
+        !resolved.starts_with(out_real),
+        "the publisher seed file {} is inside the staging directory {}; move it outside \
+         before publishing",
+        seed.display(),
+        out_real.display()
+    );
+    Ok(())
+}
+
+fn seed_from_file(path: &Path, source: &str) -> Result<SigningKey> {
+    let text =
+        crate::util::read_private_text(path, MAX_PUBLISHER_KEY_BYTES).with_context(|| {
+            format!(
+                "reading the publisher seed from {source} ({})",
+                path.display()
+            )
+        })?;
+    parse_seed(&text, source)
+}
+
+/// A seed is exactly 64 hex (32 bytes). Errors name the source, never the value.
+fn parse_seed(text: &str, source: &str) -> Result<SigningKey> {
+    let seed = text.trim();
+    ensure!(
+        seed.len() == 64 && seed.bytes().all(|byte| byte.is_ascii_hexdigit()),
+        "{source} must be exactly 64 hex characters (a 32-byte seed); \
+         generate one with `openssl rand -hex 32`"
+    );
+    let bytes = crate::vault::hex_decode(seed, source)?;
+    let seed: [u8; 32] = bytes
+        .try_into()
+        .map_err(|_| anyhow::anyhow!("{source} must be a 32-byte seed"))?;
+    Ok(SigningKey::from_bytes(&seed))
+}
+
+/// `CI` or `GITHUB_ACTIONS`, matching the CI preset's truthiness.
+fn ci_environment() -> bool {
+    ["CI", "GITHUB_ACTIONS"].iter().any(|name| {
+        env_os(name).is_some_and(|value| {
+            let value = value.to_string_lossy().to_ascii_lowercase();
+            !matches!(value.as_str(), "" | "0" | "false" | "no")
+        })
+    })
+}
+
+fn interactive() -> bool {
+    std::io::stdin().is_terminal()
+}
+
+/// A pin accepted from `--expect-key-id` or a rotation flag: either a full
+/// 64-hex public key or a 128-bit fingerprint (`ed25519:` + 32 hex). The
+/// 16-hex display id is rejected as too short to be a trust anchor.
+struct KeyAnchor {
+    fingerprint: String,
+    public_key: Option<String>,
+}
+
+impl KeyAnchor {
+    fn parse(raw: &str, source: &str) -> Result<Self> {
+        let text = raw.trim();
+        let hex = text.strip_prefix("ed25519:").unwrap_or(text);
+        if hex.len() == 64 {
+            let public_key = settings::normalize_remote_publisher_key(hex)
+                .with_context(|| format!("parsing {source} as a publisher public key"))?;
+            return Ok(Self {
+                fingerprint: super::publisher_fingerprint(&public_key)?,
+                public_key: Some(public_key),
+            });
+        }
+        let fingerprint = super::normalize_publisher_fingerprint(text)
+            .with_context(|| format!("parsing {source}"))?;
+        Ok(Self {
+            fingerprint,
+            public_key: None,
+        })
+    }
+
+    fn key_id(&self) -> Option<String> {
+        self.public_key
+            .as_deref()
+            .and_then(|key| settings::remote_key_id(key).ok())
+    }
+
+    fn validate(&self, public_key: &str, what: &str) -> Result<()> {
+        let fingerprint = super::publisher_fingerprint(public_key)?;
+        ensure!(
+            fingerprint == self.fingerprint,
+            "{what} has fingerprint {fingerprint}, but the configured pin is {}",
+            self.fingerprint
+        );
+        if let Some(expected) = &self.public_key {
+            let actual = settings::normalize_remote_publisher_key(public_key)?;
+            ensure!(
+                &actual == expected,
+                "{what} is not the configured public key"
+            );
+        }
+        Ok(())
+    }
+}
+
+fn validate_expectations(identity: &PublisherIdentity, request: &PublishRequest<'_>) -> Result<()> {
+    if let Some(raw) = request.expect_key_id {
+        KeyAnchor::parse(raw, "--expect-key-id")?
+            .validate(&identity.public_key, "the publisher key")?;
+    }
+    if let Some(raw) = request.expect_fingerprint {
+        KeyAnchor::parse(raw, "--expect-fingerprint")?
+            .validate(&identity.public_key, "the derived publisher key")?;
+    }
+    Ok(())
+}
+
+/// A key change with an external seed is verified from the key embedded in
+/// the current pointer; the old private key is never read. `--previous-*` and
+/// `--expect-*` must both name the intended old and new publishers.
+fn verify_external_rotation(
+    pointer: &IndexPointer,
+    request: &PublishRequest<'_>,
+    identity: &PublisherIdentity,
+) -> Result<()> {
+    let previous = request.previous_fingerprint.context(
+        "the remote index is signed by a different publisher key; to rotate an external key, \
+         pass --previous-fingerprint and --expect-fingerprint",
+    )?;
+    let previous = KeyAnchor::parse(previous, "--previous-fingerprint")?;
+    if pointer.public_key.is_empty() {
+        // Legacy pointers carry no embedded key: an explicit full public key
+        // is the only way to verify without the old private key.
+        let old = previous.public_key.as_deref().context(
+            "the remote index does not carry its publisher public key; pass the previous public \
+             key as --previous-fingerprint",
+        )?;
+        pointer
+            .verify_signature(old)
+            .context("the existing remote index does not verify with the previous publisher key")?;
+        previous.validate(old, "the previous publisher key")?;
+    } else {
+        pointer
+            .verify_self_signature()
+            .context("the existing remote index failed its embedded-key self-check")?;
+        previous.validate(&pointer.public_key, "the previous publisher key")?;
+    }
+
+    let expected = request
+        .expect_fingerprint
+        .or(request.expect_key_id)
+        .context(
+            "rotating an external publisher key requires --expect-fingerprint for the new key",
+        )?;
+    KeyAnchor::parse(expected, "--expect-fingerprint")?
+        .validate(&identity.public_key, "the derived publisher key")?;
+    ensure!(
+        identity.key_id != pointer.key_id,
+        "the remote index is already signed by the configured publisher key; no rotation is needed"
+    );
+    Ok(())
 }
 
 /// Active identity path, scoped to the full endpoint. One bucket can host
@@ -362,6 +672,72 @@ fn key_path(state_dir: &Path, url: &str) -> PathBuf {
 /// deployments keep signing with the key their committed pointers name.
 fn legacy_key_path(state_dir: &Path, url: &str) -> Result<PathBuf> {
     Ok(state_dir.join(format!("publisher-{}.key", bucket_id(bucket_name(url)?))))
+}
+
+/// Public metadata for an externally configured publisher key. The CLI uses
+/// this to verify a fetched pointer before staging without a reader pin; it
+/// never exposes the seed.
+pub struct PublisherKeyInfo {
+    pub public_key: String,
+    pub fingerprint: String,
+    pub key_source: &'static str,
+}
+
+/// Resolve a publisher key to its public half without ever exposing the seed.
+/// Used by `store key show` and by the CLI before staging.
+fn key_info(public_key: String, key_source: &'static str) -> Result<PublisherKeyInfo> {
+    Ok(PublisherKeyInfo {
+        fingerprint: super::publisher_fingerprint(&public_key)?,
+        public_key,
+        key_source,
+    })
+}
+
+/// Resolve the external seed (if any) and return only its public half.
+pub fn external_publisher_key(explicit_file: Option<&Path>) -> Result<Option<PublisherKeyInfo>> {
+    let Some(external) = external_key_source(explicit_file)? else {
+        return Ok(None);
+    };
+    let identity = identity_from_key(external.key, false);
+    Ok(Some(key_info(identity.public_key, external.source)?))
+}
+
+/// Resolve explicit seed file, environment, or the managed identity for `url`
+/// and return only the derived public key and fingerprint. Read-only: it never
+/// creates an identity or writes the managed key. `url` is required only for
+/// the managed source; external sources resolve without it.
+pub fn publisher_key_info(
+    explicit_file: Option<&Path>,
+    url: Option<&str>,
+    explicit_state: Option<&Path>,
+) -> Result<Option<PublisherKeyInfo>> {
+    if let Some(external) = external_key_source(explicit_file)? {
+        let identity = identity_from_key(external.key, false);
+        return Ok(Some(key_info(identity.public_key, external.source)?));
+    }
+    let Some(url) = url else {
+        return Ok(None);
+    };
+    let url = settings::normalize_remote_url(url)?;
+    let state_dir = publisher_state_dir(explicit_state)?;
+    let mut candidates = vec![key_path(&state_dir, &url)];
+    if let Ok(legacy) = legacy_key_path(&state_dir, &url) {
+        candidates.push(legacy);
+    }
+    for path in candidates {
+        match read_key(&path) {
+            Ok(key) => {
+                let identity = identity_from_key(key, false);
+                return Ok(Some(key_info(identity.public_key, "managed")?));
+            }
+            Err(err) if crate::util::is_not_found(&err) => {}
+            Err(err) => {
+                return Err(err)
+                    .with_context(|| format!("reading publisher identity {}", path.display()));
+            }
+        }
+    }
+    Ok(None)
 }
 
 /// Public key for `key_id` from trusted local publisher state: the active
@@ -396,6 +772,14 @@ pub fn publisher_public_key(
             // A damaged staged candidate is inert; the active key or another
             // candidate may still match.
             Err(_) => {}
+        }
+    }
+    // CI keeps the seed in the environment instead of managed state. Derive
+    // the same public key so an unpinned publisher can authenticate a pointer.
+    if let Some(external) = external_key_source(None)? {
+        let identity = identity_from_key(external.key, false);
+        if identity.key_id == key_id {
+            return Ok(Some(identity.public_key));
         }
     }
     Ok(None)
@@ -470,6 +854,7 @@ fn resolve_identity(
 /// endpoint (and already authenticated there). A locally staged pointer may
 /// select the next sequence but must never promote a candidate: no upload
 /// confirmed it.
+#[cfg(test)]
 fn resolve_identity_confirmed(
     state_dir: &Path,
     url: &str,
@@ -477,6 +862,29 @@ fn resolve_identity_confirmed(
     expected_key_id: Option<&str>,
     rotate: bool,
     confirmed_pointer: bool,
+) -> Result<PublisherIdentity> {
+    resolve_identity_with(
+        state_dir,
+        url,
+        current_key_id,
+        expected_key_id,
+        rotate,
+        confirmed_pointer,
+        true,
+    )
+}
+
+/// `allow_create` is false unless this is a genuinely first, interactive
+/// publish. CI and non-interactive runs must supply an existing or external
+/// identity instead of minting a throwaway one.
+fn resolve_identity_with(
+    state_dir: &Path,
+    url: &str,
+    current_key_id: Option<&str>,
+    expected_key_id: Option<&str>,
+    rotate: bool,
+    confirmed_pointer: bool,
+    allow_create: bool,
 ) -> Result<PublisherIdentity> {
     crate::util::create_private_dir_all(state_dir)?;
     let path = key_path(state_dir, url);
@@ -557,6 +965,12 @@ fn resolve_identity_confirmed(
                     .map(|key| format!("the existing index is signed by {key}"))
                     .or_else(|| expected_key_id.map(|key| format!("readers pin {key}")))
                     .unwrap_or_else(|| "a publisher identity is required".to_string())
+            );
+            ensure!(
+                allow_create,
+                "no publisher key is configured and automatic identity creation is disabled for \
+                 CI and non-interactive runs; set {ENV_KEY} to a 64-hex seed, set {ENV_KEY_FILE}, \
+                 or pass --publisher-key-file"
             );
             let identity = new_identity()?;
             let created = write_key(&path, &identity.key, false)?;
@@ -1158,6 +1572,38 @@ mod tests {
     use super::*;
     use crate::fingerprint::UnitLayout;
     use std::fs;
+    use std::sync::MutexGuard;
+
+    struct EnvGuard {
+        _lock: MutexGuard<'static, ()>,
+        previous: Option<std::collections::HashMap<String, std::ffi::OsString>>,
+    }
+
+    impl EnvGuard {
+        fn new() -> Self {
+            let lock = env_lock();
+            // Isolate this thread from the shell and from other tests.
+            let previous = TEST_ENV.with(|env| env.replace(Some(std::collections::HashMap::new())));
+            Self {
+                _lock: lock,
+                previous,
+            }
+        }
+
+        fn set(&self, name: &str, value: &str) {
+            TEST_ENV.with(|env| {
+                if let Some(env) = env.borrow_mut().as_mut() {
+                    env.insert(name.to_string(), value.into());
+                }
+            });
+        }
+    }
+
+    impl Drop for EnvGuard {
+        fn drop(&mut self) {
+            TEST_ENV.with(|env| *env.borrow_mut() = self.previous.take());
+        }
+    }
 
     fn package_dir(root: &Path, generation: &str, name: &str) -> PathBuf {
         root.join(generation).join("units").join(name)
@@ -1437,6 +1883,7 @@ mod tests {
 
     #[test]
     fn publisher_identity_is_scoped_to_the_endpoint() -> Result<()> {
+        let _env = env_lock();
         let dir = tempfile::tempdir()?;
         let a = resolve_identity(dir.path(), "s3://bucket/a", None, None, false)?;
         let b = resolve_identity(dir.path(), "s3://bucket/b", None, None, false)?;
@@ -1462,6 +1909,7 @@ mod tests {
 
     #[test]
     fn legacy_bucket_key_is_adopted_for_existing_pointers() -> Result<()> {
+        let _env = env_lock();
         let dir = tempfile::tempdir()?;
         let url = "s3://bucket/prefix";
         let key = new_identity()?;
@@ -1643,6 +2091,7 @@ mod tests {
 
     #[test]
     fn persisted_identity_verifies_an_unpinned_pointer() -> Result<()> {
+        let _env = env_lock();
         let dir = tempfile::tempdir()?;
         let identity = resolve_identity(dir.path(), "s3://bucket/prefix", None, None, false)?;
         assert_eq!(
@@ -1766,6 +2215,7 @@ mod tests {
 
     #[test]
     fn a_committed_rotation_pointer_is_recovered_on_retry() -> Result<()> {
+        let _env = env_lock();
         let temp = tempfile::tempdir()?;
         let (store, lock_path) = store_fixture(temp.path())?;
         let out_dir = temp.path().join("out");
@@ -1792,8 +2242,14 @@ mod tests {
             publisher_state: Some(&publisher_state),
             out_dir: Some(&out_dir),
             lockfile: Some(&lock_path),
+            publisher_key_file: None,
+            previous_fingerprint: None,
+            expect_fingerprint: None,
         };
 
+        // A managed identity must exist before the non-interactive publish:
+        // automatic creation is reserved for a genuine interactive first run.
+        resolve_identity(&publisher_state, "s3://bucket/prefix", None, None, false)?;
         let first = publish(&base())?;
         let first_pointer = RemotePointer {
             pointer: first.index.pointer().clone(),
@@ -1879,6 +2335,7 @@ mod tests {
         let pointer = IndexPointer {
             schema: SCHEMA_VERSION,
             key_id: "ed25519:0000000000000000".to_string(),
+            public_key: String::new(),
             sequence: 7,
             created: 1,
             expires: 2,
@@ -1962,6 +2419,7 @@ mod tests {
         let pointer = IndexPointer {
             schema: SCHEMA_VERSION,
             key_id: "ed25519:0123456789abcdef".into(),
+            public_key: String::new(),
             sequence: 7,
             created: 1,
             expires: 2,
@@ -1989,6 +2447,7 @@ mod tests {
         let pointer = |sequence: u64, body: &str| IndexPointer {
             schema: SCHEMA_VERSION,
             key_id: "ed25519:0123456789abcdef".into(),
+            public_key: String::new(),
             sequence,
             created: 1,
             expires: 2,
@@ -2093,12 +2552,14 @@ mod tests {
 
     #[test]
     fn publishes_a_store_generation_end_to_end() -> Result<()> {
+        let _env = env_lock();
         let temp = tempfile::tempdir()?;
         let (store, lock_path) = store_fixture(temp.path())?;
         let generation = "gen";
 
         let out_dir = temp.path().join("out");
         let publisher_state = temp.path().join("publisher");
+        let managed = resolve_identity(&publisher_state, "s3://bucket/prefix", None, None, false)?;
         let request = PublishRequest {
             store_root: &store,
             cwd: temp.path(),
@@ -2121,6 +2582,9 @@ mod tests {
             publisher_state: Some(&publisher_state),
             out_dir: Some(&out_dir),
             lockfile: Some(&lock_path),
+            publisher_key_file: None,
+            previous_fingerprint: None,
+            expect_fingerprint: None,
         };
         let first = publish(&request)?;
         assert_eq!(first.units, 1);
@@ -2138,7 +2602,9 @@ mod tests {
             first.uploads.last().map(|upload| upload.key.as_str()),
             Some("index.json")
         );
-        assert!(first.identity_created);
+        assert!(!first.identity_created);
+        assert_eq!(first.index.pointer().key_id, managed.key_id);
+        assert_eq!(first.key_source, "managed");
 
         let second = publish(&request)?;
         assert_eq!(second.index.pointer().sequence, 2);
@@ -2149,6 +2615,7 @@ mod tests {
 
     #[test]
     fn rotation_signs_with_the_candidate_and_promotes_after_confirmation() -> Result<()> {
+        let _env = env_lock();
         let temp = tempfile::tempdir()?;
         let (store, lock_path) = store_fixture(temp.path())?;
         let out_dir = temp.path().join("out");
@@ -2175,6 +2642,9 @@ mod tests {
             publisher_state: Some(&publisher_state),
             out_dir: Some(&out_dir),
             lockfile: Some(&lock_path),
+            publisher_key_file: None,
+            previous_fingerprint: None,
+            expect_fingerprint: None,
         };
 
         let staged = publish(&request)?;
@@ -2214,6 +2684,7 @@ mod tests {
 
     #[test]
     fn state_rejection_keeps_the_staged_candidate() -> Result<()> {
+        let _env = env_lock();
         let temp = tempfile::tempdir()?;
         let (store, lock_path) = store_fixture(temp.path())?;
         let out_dir = temp.path().join("out");
@@ -2240,6 +2711,9 @@ mod tests {
             publisher_state: Some(&publisher_state),
             out_dir: Some(&out_dir),
             lockfile: Some(&lock_path),
+            publisher_key_file: None,
+            previous_fingerprint: None,
+            expect_fingerprint: None,
         };
         let staged = publish(&request)?;
         let active_path = key_path(&publisher_state, "s3://bucket/prefix");
@@ -2279,6 +2753,136 @@ mod tests {
             candidate.key_id
         );
         assert!(!rotation_path(&active_path, &candidate.key_id).exists());
+        Ok(())
+    }
+
+    fn external_request<'a>(
+        store: &'a Path,
+        cwd: &'a Path,
+        out: &'a Path,
+        state: &'a Path,
+        lock: &'a Path,
+    ) -> PublishRequest<'a> {
+        PublishRequest {
+            store_root: store,
+            cwd,
+            url: "s3://bucket/prefix",
+            reader_url: "s3://bucket/prefix",
+            tier: RemoteTier::Libraries,
+            generation: Some("gen"),
+            profile: Some("debug"),
+            selector: None,
+            sequence: None,
+            current: None,
+            reset_sequence: false,
+            allow_staged_pointer: false,
+            valid_for: Duration::from_secs(3_600),
+            source_commit: "0123456789abcdef0123456789abcdef01234567",
+            ci_job: "ci/test",
+            notes: "",
+            expect_key_id: None,
+            rotate_key: false,
+            publisher_state: Some(state),
+            out_dir: Some(out),
+            lockfile: Some(lock),
+            publisher_key_file: None,
+            previous_fingerprint: None,
+            expect_fingerprint: None,
+        }
+    }
+
+    #[test]
+    fn environment_seed_wins_over_managed_state() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let (store, lock_path) = store_fixture(temp.path())?;
+        let out_dir = temp.path().join("out");
+        let publisher_state = temp.path().join("publisher");
+        let managed = resolve_identity(&publisher_state, "s3://bucket/prefix", None, None, false)?;
+
+        let guard = EnvGuard::new();
+        guard.set(ENV_KEY, &crate::vault::hex_encode(&[9u8; 32]));
+        let outcome = publish(&external_request(
+            &store,
+            temp.path(),
+            &out_dir,
+            &publisher_state,
+            &lock_path,
+        ))?;
+
+        let expected = identity_from_key(SigningKey::from_bytes(&[9u8; 32]), false);
+        assert_eq!(outcome.index.pointer().key_id, expected.key_id);
+        assert_ne!(outcome.index.pointer().key_id, managed.key_id);
+        assert_eq!(outcome.key_source, "environment");
+        assert!(outcome.external_key);
+        assert_eq!(
+            identity_from_key(
+                read_key(&key_path(&publisher_state, "s3://bucket/prefix"))?,
+                false
+            )
+            .key_id,
+            managed.key_id,
+            "an external seed must not replace the managed identity"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn ci_without_a_key_fails_before_staging_and_creates_nothing() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let (store, lock_path) = store_fixture(temp.path())?;
+        let out_dir = temp.path().join("out");
+        let publisher_state = temp.path().join("publisher");
+
+        let guard = EnvGuard::new();
+        guard.set("CI", "true");
+        let err = publish(&external_request(
+            &store,
+            temp.path(),
+            &out_dir,
+            &publisher_state,
+            &lock_path,
+        ))
+        .err()
+        .expect("CI without a key must fail closed");
+        let text = format!("{err:#}");
+        assert!(text.contains(ENV_KEY), "{text}");
+        assert!(
+            !key_path(&publisher_state, "s3://bucket/prefix").exists(),
+            "CI must not create a publisher identity"
+        );
+        assert!(
+            !rotation_path(
+                &key_path(&publisher_state, "s3://bucket/prefix"),
+                "ed25519:0000000000000000"
+            )
+            .exists(),
+            "no staged candidate either"
+        );
+        assert!(
+            !out_dir.join(super::super::INDEX_FILE).exists(),
+            "the failure happens before the index is staged"
+        );
+        assert!(!out_dir.join(super::super::BLOBS_DIR).exists());
+        Ok(())
+    }
+
+    #[test]
+    fn key_info_resolves_external_and_managed_sources() -> Result<()> {
+        let guard = EnvGuard::new();
+        let temp = tempfile::tempdir()?;
+        let publisher_state = temp.path().join("publisher");
+        let managed = resolve_identity(&publisher_state, "s3://bucket/prefix", None, None, false)?;
+        let info = publisher_key_info(None, Some("s3://bucket/prefix"), Some(&publisher_state))?
+            .expect("the managed identity");
+        assert_eq!(info.public_key, managed.public_key);
+        assert_eq!(info.key_source, "managed");
+
+        guard.set(ENV_KEY, &crate::vault::hex_encode(&[11u8; 32]));
+        let external =
+            publisher_key_info(None, None, Some(&publisher_state))?.expect("the environment seed");
+        let expected = identity_from_key(SigningKey::from_bytes(&[11u8; 32]), false);
+        assert_eq!(external.public_key, expected.public_key);
+        assert_eq!(external.key_source, "environment");
         Ok(())
     }
 }

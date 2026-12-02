@@ -174,7 +174,9 @@ Straight-to-the-point commands for humans and AI agents:
 ### Shared Compiled Dependencies from CI (remote tier)
 * **You are a developer or agent and want CI's compiled dependencies locally (one-time setup):**
   ```bash
-  epicenter setup --remote-url https://cache.example/deps --remote-key <public-key-hex-or-file> --remote-tier libraries
+  epicenter setup --remote-url https://cache.example/deps --remote-tier libraries \
+    --remote-key-fingerprint ed25519:<32 hex from CI or an administrator>
+  # First-use confirmation is only for authenticated s3:// endpoints; HTTPS needs a pin.
   epicenter exec -- cargo build --locked
   ```
 * **You want to skip the remote for one job (debugging, offline work):**
@@ -368,32 +370,41 @@ behaves exactly as before.
 
 | Role | Runs | Needs | Writes |
 |---|---|---|---|
-| **Publisher** (CI, trusted) | `exec --harvest`, then `store publish` | AWS write credentials (or none for a local-only dry run), a persistent private identity directory | bucket: `blobs/`, `indexes/`, `publisher.json`, `index.json` |
+| **Publisher** (CI, trusted) | `exec --harvest`, then `store publish` | AWS write credentials and the publisher seed in a CI secret | bucket: `blobs/`, `indexes/`, `publisher.json`, `index.json` |
 | **Reader** (developer, agent, CI test job) | `setup --remote-*` once, then `exec` | Anonymous HTTPS, or a read-only S3 role | local cache and local vault only |
 
 Readers never write the bucket. The publisher never trusts the bucket for keys.
 
 #### Trust rules (read before rolling out)
 
-1. The **public key comes from the publisher's job log or an admin channel**, never from the
-   bucket. The bucket is untrusted storage.
-2. A reader is only as good as its pin. Rotating the key means re-running `setup` on every reader.
-3. The signed index also names the **endpoint(s) it was published for** (the storage URL and the
+1. Readers pin a **128-bit fingerprint**, `ed25519:` + 32 hex. The 16-hex display id is a label
+   for logs, never a pin.
+2. The public key is carried **inside the signed `index.json` pointer** and fetched from the
+   authenticated endpoint. The bucket never stores the trusted fingerprint; the reader computes
+   it from the carried key and compares it with the pin.
+3. First use is explicit TOFU, allowed only for an authenticated private endpoint. Shared or
+   anonymous buckets, teams and CI readers must be pre-pinned. `exec` and CI never prompt.
+4. The signed index also names the **endpoint(s) it was published for** (the storage URL and the
    reader URL). A reader accepts it only at the URL from the handoff. One key may publish several
    prefixes safely: an index copied or served at another prefix fails the endpoint check, even
-   when the signature, key id, tier and machine tuple all match.
-4. Remote units are an exact match. Toolchain, host, target, profile, `RUSTFLAGS`/config,
+   when the signature, fingerprint, tier and machine tuple all match.
+5. Remote units are an exact match. Toolchain, host, target, profile, `RUSTFLAGS`/config,
    layout, registry source and `CARGO_HOME` must all match; anything else is a silent miss that
    builds locally.
-5. Keep the reader and publisher on the same runner class (OS, architecture, libc) and the same
-   pinned toolchain. A `ubuntu-latest` reader will not match a self-hosted publisher with a
-   different glibc or rustc.
-6. Epicenter does not prove a dependency is safe. It proves the publisher signed it.
+6. Keep the reader and publisher on the same runner class (OS, architecture, libc) and the same
+   pinned toolchain. An `ubuntu-latest` reader will not match a publisher with a different glibc
+   or rustc.
+7. Epicenter does not prove a dependency is safe. It proves the publisher signed it.
 
 #### Publisher (CI, trusted branches only)
 
 Run the publisher only for trusted events (`push` to the default branch, a schedule, or
 `workflow_dispatch`). Never use `pull_request_target` and never run it on fork PRs.
+
+Create the seed once with `openssl rand -hex 32` and store the 64-hex value only as the
+**environment secret** `EPICENTER_PUBLISHER_KEY` on a protected `publish` environment. It is one
+key per bucket/prefix, not per run. Do not use `keygen`, a passphrase/KDF, a state directory or a
+GitHub cache; the workflow loads the seed from the secret on every run.
 
 ```yaml
 name: epicenter-publish
@@ -405,7 +416,7 @@ on:
   workflow_dispatch:
 
 permissions:
-  id-token: write                  # OIDC to AWS; no long-lived keys in the repo
+  id-token: write                  # OIDC to AWS; no long-lived AWS keys in the repo
   contents: read
 
 concurrency:
@@ -414,12 +425,11 @@ concurrency:
 
 jobs:
   publish:
-    runs-on: [self-hosted, linux, x64, epicenter]   # persistent identity directory
+    environment: publish           # required reviewers; holds EPICENTER_PUBLISHER_KEY
+    runs-on: ubuntu-latest
     env:
-      CARGO_HOME: /var/lib/epicenter/cargo-home     # identical on every reader
-      EPICENTER_PUBLISHER_STATE: /var/lib/epicenter/publisher
-      EPICENTER_REMOTE: s3://${{ vars.EPICENTER_BUCKET }}/deps
-      EPICENTER_READER_URL: https://cache.example/deps
+      CARGO_HOME: /home/runner/.cargo   # identical on every reader
+      EPICENTER_PUBLISHER_KEY: ${{ secrets.EPICENTER_PUBLISHER_KEY }}
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@master          # pin the commit SHA in your fork
@@ -428,50 +438,53 @@ jobs:
       - run: cargo install epicenter-cli --version <pinned> --locked
       - uses: aws-actions/configure-aws-credentials@v4
         with:
-          role-to-assume: arn:aws:iam::123456789012:role/epicenter-publisher
-          aws-region: eu-west-1
+          role-to-assume: ${{ vars.AWS_PUBLISH_ROLE_ARN }}
+          aws-region: ${{ vars.AWS_REGION }}
       - run: epicenter setup --preset ci
       - run: epicenter exec --harvest -- cargo build --locked
       - name: Rehearse the publish (no remote writes)
-        run: epicenter store publish --dry-run --url "$EPICENTER_REMOTE" --reader-url "$EPICENTER_READER_URL" --tier libraries --profile debug
+        run: epicenter store publish --dry-run --url "s3://${{ vars.S3_BUCKET }}/${{ vars.S3_PREFIX }}" --tier libraries --profile debug
       - name: Publish
-        run: epicenter store publish --url "$EPICENTER_REMOTE" --reader-url "$EPICENTER_READER_URL" --tier libraries --profile debug
+        run: epicenter store publish --url "s3://${{ vars.S3_BUCKET }}/${{ vars.S3_PREFIX }}" --tier libraries --profile debug
 ```
 
 What each step does:
 - `exec --harvest` builds with the same flags readers use and stores the new units locally.
-- `store publish --dry-run` fetches the current pointer read-only and stages the index locally.
+- `store publish --dry-run` verifies the seed, fetches the current pointer read-only and stages
+  the index locally. It never creates an identity.
 - `store publish` signs the index, uploads the immutable objects first, writes `publisher.json`
-  and `index.json` last, and prints the reader handoff.
+  and `index.json` last, advances the sequence and prints the fingerprint handoff.
 
-The first publish creates the identity under `EPICENTER_PUBLISHER_STATE` and prints the public
-key and the exact reader `setup` line in the job summary. Copy that line once into the reader's
-setup. Later publishes reuse the identity silently.
+A fresh runner is expected: the seed is the identity, so two publishes from different runners
+produce the same fingerprint and a monotonic sequence. If a CI job has no key source, publish
+fails before staging and creates nothing; it never mints a throwaway identity.
 
 **Publisher caveats:**
-- The identity directory must persist and stay private. Do not put it in a GitHub Actions cache,
-  artifact, repository, bucket or the vault. A GitHub-hosted runner is ephemeral and loses it, so
-  use a persistent self-hosted runner. If an index exists but the identity is missing, publish
-  fails closed. Restore the directory or rotate deliberately with `--rotate-key`; never
-  auto-rotate.
+- The seed never appears in stdout/stderr, errors, argv, env dumps, artifacts or summaries.
+  `epicenter store key show` reads a seed file, the environment or managed state and prints only
+  the public key and fingerprint; use it in a private terminal, not CI logs.
 - The index expires after 30 days by default (`--valid-for`, maximum 90 days). Keep the schedule
   shorter than the validity window. An expired index makes readers fall back to local builds.
 - A missing pointer with prior publish state fails closed. Use `--reset-sequence` only for a
-  deliberate recovery, never in automation.
+  deliberate recovery, never in automation. The publisher checkpoint is job-local scratch; the
+  sequence is also read from the remote pointer, and readers enforce `min_sequence`.
 - Set a bucket lifecycle rule that aborts incomplete multipart uploads (for example after one day).
 - Required IAM: readers need `s3:GetObject` on `prefix/*`. Publishers add `s3:PutObject` and
   `s3:AbortMultipartUpload` on `prefix/*`. `s3:ListBucket` is optional and only turns a missing
   object's 403 into a clean 404. epicenter never deletes objects.
+- **Rotation:** generate a new seed and derive its fingerprint, add that fingerprint to readers
+  (overlap with `publisher_key_fingerprints`), replace the CI secret, then publish with
+  `--previous-fingerprint ed25519:<old 32 hex> --expect-fingerprint ed25519:<new 32 hex>`. The
+  publisher verifies the current pointer with the old public key carried in it; no old private
+  key is needed. Without the flags a key change is refused. Remove the old fingerprint and secret
+  after the overlap. `--rotate-key` exists only for the managed-state identity and is not used
+  with the CI secret.
+- `--expect-key-id` accepts a 32-hex fingerprint or a 64-hex public key and rejects a 16-hex
+  value, which is a display id rather than a trust anchor.
 
 #### Reader (developers, agents, CI test jobs)
 
-One-time setup with the handoff line from the publisher's job summary:
-
-```bash
-epicenter setup --remote-url https://cache.example/deps --remote-key <public-key> --remote-tier libraries
-```
-
-Then use the normal commands. Remote fetch happens inside `exec`, before the build:
+Remote fetch happens inside `exec`, before the build:
 
 ```bash
 epicenter exec -- cargo test --locked
@@ -483,36 +496,122 @@ A successful fetch prints one line:
   remote      N unit(s) · M file(s) · X MiB
 ```
 
-Readers need no credentials for a public HTTPS endpoint. A private S3 bucket needs a read-only
-role. Readers in CI on the same runner class as the publisher can use the same job:
+Onboarding has three modes:
+
+- **First use (solo, private authenticated bucket):**
+  ```bash
+  epicenter setup --remote-url s3://bucket/prefix --remote-tier libraries --trust-on-first-use
+  ```
+  `--trust-on-first-use` asserts that only the intended publisher can write this prefix; the
+  scheme alone cannot prove it. `setup` then fetches the pointer, verifies it with its carried key,
+  prints the fingerprint and short id, and asks once. `--yes` answers non-interactively (both flags
+  are required in CI), and `--require-pin` refuses first use. The fingerprint is stored globally;
+  later runs do not prompt.
+- **Pinned (teams, CI readers, shared/anonymous buckets):**
+  ```bash
+  epicenter setup --remote-url s3://bucket/prefix \
+    --remote-key-fingerprint ed25519:<32 hex> --remote-tier libraries
+  ```
+  The value comes from an org/repo variable, `doctor`, or the publisher's trusted output. A
+  `--remote-key <64 hex|FILE>` full-key pin is still supported. `setup` does not fetch for trust
+  and does not prompt.
+- **Seed-derived (owner who holds the seed locally):**
+  ```bash
+  epicenter setup --remote-url s3://bucket/prefix --publisher-key-file <seed-file>
+  ```
+  The key and fingerprint are derived locally; no first-use fetch and no trust in the bucket.
+
+A private bucket uses SigV4 with a read-only role or profile; a public bucket is read anonymously
+over HTTPS. Both still pin the publisher fingerprint.
+
+**Private bucket — SigV4 read-only:**
+
+Keep Block Public Access on and give readers only `s3:GetObject` on
+`arn:aws:s3:::BUCKET/PREFIX/*` (optionally `s3:ListBucket` scoped with `s3:prefix = "PREFIX/*"`).
+The reader role trusts only the reader workflow or environment; it never receives write permission.
+
+A developer with a read-only AWS profile:
+
+```bash
+AWS_PROFILE=epicenter-reader epicenter setup --remote-url s3://BUCKET/PREFIX \
+  --remote-key-fingerprint ed25519:<32 hex> --remote-tier libraries
+AWS_PROFILE=epicenter-reader epicenter exec -- cargo build --locked
+```
+
+The CI reader assumes its read-only role through OIDC:
 
 ```yaml
 jobs:
   test:
-    runs-on: [self-hosted, linux, x64, epicenter]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      id-token: write
     env:
-      CARGO_HOME: /var/lib/epicenter/cargo-home
+      CARGO_HOME: /home/runner/.cargo
+      EPICENTER_REMOTE_URL: s3://${{ vars.S3_BUCKET }}/${{ vars.S3_PREFIX }}
+      EPICENTER_REMOTE_KEY_FINGERPRINT: ${{ vars.EPICENTER_REMOTE_KEY_FINGERPRINT }}
+      EPICENTER_REMOTE_MIN_SEQUENCE: ${{ vars.EPICENTER_REMOTE_MIN_SEQUENCE }}
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@master
         with:
           toolchain: 1.91.0
       - run: cargo install epicenter-cli --version <pinned> --locked
-      - run: epicenter setup --remote-url https://cache.example/deps --remote-key "$EPICENTER_PUBLIC_KEY" --remote-tier libraries
-        env:
-          EPICENTER_PUBLIC_KEY: ${{ vars.EPICENTER_PUBLIC_KEY }}
+      - uses: aws-actions/configure-aws-credentials@v4
+        with:
+          role-to-assume: ${{ vars.AWS_READ_ROLE_ARN }}
+          aws-region: ${{ vars.AWS_REGION }}
       - run: epicenter exec -- cargo test --locked
 ```
 
-For fork PRs, GitHub gives no secrets. Use anonymous HTTPS (no AWS keys needed) or skip the
-remote and build locally with `epicenter exec --no-remote -- cargo test --locked`.
+**Public bucket — anonymous HTTPS (optional):**
+
+Use this only when every published artifact is already public. A public bucket exposes package
+names, versions, checksums, the publisher public key and CI metadata to anyone with the URL.
+
+```bash
+epicenter setup --remote-url "https://BUCKET.s3.REGION.amazonaws.com/PREFIX" \
+  --remote-key-fingerprint ed25519:<32 hex> --remote-tier libraries
+```
+
+The CI reader needs no AWS credentials and no `id-token` permission:
+
+```yaml
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    env:
+      CARGO_HOME: /home/runner/.cargo
+      EPICENTER_REMOTE_URL: https://${{ vars.S3_BUCKET }}.s3.${{ vars.AWS_REGION }}.amazonaws.com/${{ vars.S3_PREFIX }}
+      EPICENTER_REMOTE_KEY_FINGERPRINT: ${{ vars.EPICENTER_REMOTE_KEY_FINGERPRINT }}
+      EPICENTER_REMOTE_MIN_SEQUENCE: ${{ vars.EPICENTER_REMOTE_MIN_SEQUENCE }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: 1.91.0
+      - run: cargo install epicenter-cli --version <pinned> --locked
+      - run: epicenter exec -- cargo test --locked
+```
+
+`--trust-on-first-use` is only for a private `s3://` endpoint whose write access is already the
+trust boundary. Teams and CI readers should use `--remote-key-fingerprint` instead.
+
+`EPICENTER_REMOTE_MIN_SEQUENCE` is optional but recommended for fresh readers; the publisher
+prints the sequence. For fork PRs, GitHub gives no secrets. On a private bucket, skip the remote
+and build locally; on a public bucket, use anonymous HTTPS with a pre-pinned fingerprint:
+`epicenter exec --no-remote -- cargo test --locked`.
 
 **Reader rules:**
 - Pass `--locked` and keep a checked-in `Cargo.lock`. Without a readable lock, remote fetch is
   skipped.
 - Do not pass `--target` to `exec`. Remote fetch is not used for a child `--target`.
 - Keep `CARGO_HOME` identical to the publisher's. A different path is a silent miss.
-- Use `--no-remote` to isolate a problem; it skips both the fetch and the cache overlay.
+- Pin the fingerprint, not the 16-hex display id. Use `--no-remote` to isolate a problem; it skips
+  both the fetch and the cache overlay.
 
 #### Troubleshooting zero hits
 
@@ -525,15 +624,19 @@ remote and build locally with `epicenter exec --no-remote -- cargo test --locked
 | `doctor`: `remote credentials unavailable` | S3 credentials are missing or the profile is not owner-only | Configure the AWS environment or a private profile |
 | `doctor`: `remote S3 transport has no region` | `AWS_REGION` / `AWS_DEFAULT_REGION` is unset | Export the region |
 | `doctor`: `CARGO_HOME ... differs` | Raw `cargo` uses another home than `exec` | Use `exec` for remote-seeded builds |
+| verify: `publisher fingerprint mismatch` | The pointer is signed by a key other than the pin | Re-check the trusted fingerprint; rotate deliberately |
+| verify: `fingerprint pin too short` | A 16-hex display id was used as a pin | Use `ed25519:` + 32 hex |
+| verify: `public key missing` / republish hint | Old pointer without `public_key` under a fingerprint pin | Upgrade the publisher and republish |
 
 #### For AI agents
 
 - Never run `store publish` outside the CI publisher job.
-- Never take the public key from the bucket or from a file the bucket delivered. Use the
-  handoff line from CI.
-- Never put `[remote]` endpoint, key or credential fields in a project `epicenter.toml`; the
-  project may only set `tier`.
-- Never pass a private key on the command line. The publisher reads the identity directory only.
+- Never take the public key from the bucket as a trust anchor. Pin the fingerprint from CI or the
+  admin channel; the key carried in the pointer is only accepted after it matches the pin.
+- Never put `[remote]` endpoint, fingerprint, key or credential fields in a project
+  `epicenter.toml`; the project may only set `tier`.
+- Never put the seed in argv, logs or a repository file. CI reads it from the environment secret;
+  local seed derivation uses `--publisher-key-file`.
 - Use `exec` for cargo builds that should use the remote, `exec --no-remote` for local-only runs,
   and `doctor --json` for the machine-readable status.
 
@@ -592,39 +695,47 @@ Remote artifact distribution uses a deliberately small table:
 [remote]
 tier = "libraries"                 # "libraries" | "full"
 url = "https://cache.example/epicenter"
-publisher_key = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+
+# one anchor: 128-bit fingerprint (32 hex), not the 16-hex display id
+publisher_key_fingerprint = "ed25519:0123456789abcdef0123456789abcdef"
+# publisher_key = "<64 hex>"                                  # full-key pin, still supported
+# publisher_key_fingerprints = ["ed25519:new…", "ed25519:old…"] # rotation overlap
+
+min_sequence = 42                  # optional replay floor for fresh readers
 ```
 
 - `tier` defaults to `libraries`. A project may set only `[remote] tier`; it can tighten `full` to `libraries`, and may select `full` only when the global tier is already `full`.
 - `url` selects the transport: `https://` is anonymous GET, `s3://bucket/prefix` is authenticated S3 (SigV4). TLS is mandatory for both; redirects and non-identity content encodings are refused. Region and credentials come from `AWS_REGION`/`AWS_DEFAULT_REGION` and the AWS environment or a shared profile; custom S3-compatible endpoints use `AWS_ENDPOINT_URL_S3`. The credentials file must be a regular, owner-only file (`0600`/private DACL). Proxies and `SSL_CERT_FILE` are environment-only. No IMDS/ECS metadata, and no secrets in `epicenter.toml`. Unix builds use `rustls`; Windows uses the OS Schannel provider, with the same certificate-validation policy.
-- `publisher_key` is the pinned Ed25519 public key, 64 hex characters. The short key id is derived from its fingerprint (`ed25519:<16 hex>`). Obtain the key from the CI job summary or an admin-managed channel, **never from the bucket**.
-- The remote import cache defaults to the per-user OS cache (`$XDG_CACHE_HOME/epicenter/remote`, `~/Library/Caches/epicenter/remote`, or `%LOCALAPPDATA%\epicenter\remote`); it is not configurable in the policy file.
-- `epicenter setup --remote-url URL --remote-key HEX|FILE --remote-tier libraries|full` writes the global table and prints the derived key id. `--remote-off` removes it.
+- `publisher_key_fingerprint` is `ed25519:` + the first 16 bytes of `SHA-256(public_key)` as 32 hex. `publisher_key` is the full 64-hex Ed25519 public key. Both are trust anchors and global-only; the 16-hex `key_id` is a display label and is rejected as a pin.
+- `publisher_key_fingerprints` lists two fingerprints during rotation. Trust anchors are global-only; a project may not set them.
+- `min_sequence` is a global-only replay floor: a fresh reader rejects any index below it even with no local state.
+- Environment overrides for ephemeral readers: `EPICENTER_REMOTE_URL`, `EPICENTER_REMOTE_KEY`, `EPICENTER_REMOTE_KEY_FILE`, `EPICENTER_REMOTE_KEY_FINGERPRINT`, `EPICENTER_REMOTE_MIN_SEQUENCE`. `doctor` reports each value's source.
+- `epicenter setup --remote-url URL --remote-key-fingerprint FP --remote-tier libraries|full` writes the pin; `--remote-key HEX|FILE` writes a full-key pin; `--publisher-key-file SEED` derives the pin locally. Conflicting pins are an error. `--remote-off` removes the table.
 - `epicenter exec --no-remote` and `epicenter store restore --no-remote` force a local-only operation.
-- `doctor` reports the effective tier/source, enabled state, endpoint, key id, transport/region, cache path, credential source and resolved S3 endpoint; `--json` uses the same shape. It warns when an S3 endpoint has no region or credentials.
+- `doctor` reports the effective pin mode, fingerprint, resolved key id, last sequence and floor, tier/source, endpoint, transport/region, cache path, credential source and resolved S3 endpoint; `--json` uses the same shape. It warns when an S3 endpoint has no region or credentials.
 
-**Publisher-key handoff:** CI prints the public key and its key id; a developer copies the exact `setup --remote-key ...` command or file from that trusted output. A key fetched from the bucket is only a TOFU hint, not a trust anchor, and epicenter does not use it automatically.
+**Publisher-key handoff:** the publisher prints the fingerprint and short id by default (`--no-handoff` suppresses them); `--print-public-key` adds the public key. A developer copies the exact `setup --remote-key-fingerprint ...` line or the org/repo variable from that trusted output. A key fetched from the bucket is never trusted on its own.
 
 #### Index and CAS layout
 
 A published bucket is deliberately small:
 
 ```text
-index.json                 small Ed25519-signed pointer
+index.json                 small Ed25519-signed pointer (carries the public key)
 indexes/<sha256>.json      immutable canonical index body
 publisher.json             human-readable copy of the signed metadata
 blobs/<sha256>             immutable stored file (gzip or raw)
 ```
 
-- `index.json` carries the schema, publisher key id, sequence, created/expiry, body SHA-256/size and the signature over its canonical bytes (domain-separated).
+- `index.json` carries the schema, key id, public key, sequence, created/expiry, body SHA-256/size and the signature over its canonical bytes (domain-separated). The public key is covered by the signature.
 - `indexes/<sha256>.json` is the canonical body: tier, the signed endpoint(s), publisher metadata, compatibility tuple and unit/file refs. It is immutable and addressed by the hash the signed pointer commits to.
 - The endpoint list is part of the signed body, so it is covered by the pointer signature. It names the storage URL (`s3://bucket/prefix`) and, when `--reader-url` differs, the reader URL. A reader refuses an index whose endpoints do not include its configured `url`; trailing-slash spellings compare equal. Indexes published before this binding are refused with a re-publish hint, so upgrade the publisher and readers together.
 - `blobs/<sha256>` stores one file per object. The index records the stored hash/size and the decoded hash/size, so a reader verifies the object before decompressing it and verifies the decoded bytes again.
-- `publisher.json` mirrors the signed metadata for humans and CI logs; it is not a trust anchor.
+- `publisher.json` mirrors the signed metadata (including `public_key`) for humans and CI logs; it is not a trust anchor.
 
 Remote parsing is strict: fields and paths are bounded, control/bidi formatting characters are rejected, registry/git URLs must not embed credentials, and an S3 prefix cannot contain empty, `.`, or `..` components. Blob imports stream against the signed decoded size; only small blobs are buffered in memory.
 
-Readers verify the pointer signature, key id, sequence/expiry, body hash/size/canonical form, the signed endpoint binding and then each blob. They keep the highest accepted sequence per endpoint/key under the OS state directory and reject rollback, same-sequence equivocation and expired indexes. Rotation/revocation is a trusted-channel operation: re-pin the new key with `setup`; an old-key index fails both the key-id and signature checks. A deliberate sequence reset under the same key requires clearing the local state.
+Readers verify in this order: the pointer parses; `public_key` is 64 hex and a valid Ed25519 point; its 128-bit fingerprint equals the pin; `key_id` equals the short id of that key; the pointer signature verifies with that key; then sequence, `min_sequence`, expiry, body hash/size/canonical form, the signed endpoint binding and each blob. The highest accepted sequence is kept per endpoint and full public-key hash, so two keys never share replay state. Rotation/revocation is a trusted-channel operation: add the new fingerprint to readers, then republish. An old-key index fails the fingerprint pin even before the signature check.
 
 `libraries` indexes contain only non-executable library/metadata units. `full` may add build-script trees and proc-macro/shared objects; a `libraries` reader accepts a `full` index but imports only non-executable units (the reader-side filter is the boundary). Path/workspace units are always excluded. `doctor` compares the last verified index tuple (rustc, Cargo, target, cargo home, flags, layout, registry source path) with this machine and names each mismatch; the reader applies the same tuple before filtering units.
 
@@ -658,19 +769,41 @@ epicenter store publish \
 - `--sequence` is only for explicit recovery; the default advances past the staged index and refuses a rollback. `--valid-for` defaults to `30d` (max `90d`).
 - Configure a bucket lifecycle rule that aborts incomplete multipart uploads (for example after one day). The publisher aborts its own parts on failure, but a lost `CreateMultipartUpload` response can still leave an orphan.
 
-**Publisher identity.** The CI job owns the signing identity. On first publish the publisher creates a private key under the OS state directory (`$XDG_STATE_HOME/epicenter/publisher`, macOS Application Support, or `%LOCALAPPDATA%\epicenter\publisher`; override with `--publisher-state` or `EPICENTER_PUBLISHER_STATE`). It prints the public key and the exact `setup` handoff in the job summary; later publishes reuse the identity silently.
+**Publisher identity and seed sources.** The seed is a 32-byte Ed25519 seed stored as exactly 64 hex. Precedence:
 
-- The identity directory must be **persistent and private**. It also stores the last published sequence/ETag per endpoint, so a missing remote index cannot silently restart at 1. Do not put it in a CI cache, artifact, repository, bucket or the vault.
-- If an index already exists but the identity is missing, the publisher fails closed instead of silently rotating. Restore the directory or use `--rotate-key` and re-pin readers.
-- `--rotate-key` is manual. Readers must re-pin through the trusted channel; there is no automatic rotation.
-- A rotation stages the new key beside the active one and signs the index with it. The candidate is promoted only after the upload is verified and the publisher checkpoint accepts the new sequence. If the process is interrupted after the pointer is committed but before the promotion, the next ordinary publish authenticates that pointer with the staged candidate whose key id matches it, signs the next index, and promotes the candidate at the end; `--rotate-key` is only needed when that candidate no longer exists. A locally staged pointer never promotes a candidate, and a rejected checkpoint leaves the candidate staged. Overlapping rotations stage separate per-key candidates, so one cannot overwrite another. Keys and candidates are scoped to the full endpoint (bucket and prefix): rotating one prefix never replaces the identity another prefix's pointer names. A key stored under the pre-scope bucket name is adopted on first use.
-- The private key is never accepted on the command line and never printed. `--expect-key-id` (or the global `publisher_key`) rejects an unexpected identity before signing.
-- The publisher fetches the remote `index.json` before staging, verifies its signature and key id, and advances the sequence. If the pointer is missing but `publisher.json` or publisher state says this bucket was published before, it fails closed unless `--reset-sequence` is explicit. Recovery then starts above the saved checkpoint (sequence 1 only for a first publish), and an explicit lower sequence is refused before the upload. `--dry-run` fetches the pointer read-only, stages locally and prints the plan without writing.
+| Order | Source | Notes |
+|---|---|---|
+| 1 | `--publisher-key-file PATH` | explicit file, strict 64-hex seed |
+| 2 | `EPICENTER_PUBLISHER_KEY_FILE` | file path |
+| 3 | `EPICENTER_PUBLISHER_KEY` | 64-hex seed in the environment (CI secret) |
+| 4 | managed state file | `--publisher-state` / `EPICENTER_PUBLISHER_STATE` / OS default |
+| 5 | auto-create | only interactive, with no existing index and no pin |
+
+- A key from sources 1–3 is authoritative; the managed key file is not read or written. The state
+  directory remains job-local scratch for staging and the last-sequence record, and never holds
+  the key when an external seed is supplied.
+- In CI (`CI` or `GITHUB_ACTIONS` set) with no key source, publish **fails** before staging and
+  creates nothing. `--dry-run` also requires a key and never creates an identity.
+- The seed is never accepted on the command line and never printed. `--expect-key-id` rejects an
+  unexpected identity before signing; errors name the source, never the value.
+- The publisher fetches the remote `index.json` before staging, verifies it with the derived
+  public key and advances the sequence. If the pointer is missing but `publisher.json` or the
+  checkpoint says this bucket was published before, it fails closed unless `--reset-sequence` is
+  explicit. Recovery starts above the saved checkpoint (sequence 1 only for a first publish).
+- `--dry-run` fetches the pointer read-only, stages locally and prints the plan without writing.
+
+**Rollback and incident note.** Published indexes and blobs are immutable, so the previous index
+stays valid until it expires; readers that cannot verify the current pointer fall back to a local
+build. A bad publish is fixed by publishing a corrected index with the next sequence, not by
+deleting objects. `--reset-sequence` is only for a lost pointer and is never used in automation.
+If the seed leaks, rotate immediately (new seed, readers overlap, `--previous-fingerprint` /
+`--expect-fingerprint`, replace the secret) and revoke the old pin; a reader with the old pin
+keeps rejecting the new index until it is updated, which is the intended failure.
 
 The printed handoff is public data:
 
 ```bash
-epicenter setup --remote-url '<reader-url>' --remote-key '<public-key>' --remote-tier libraries
+epicenter setup --remote-url '<reader-url>' --remote-key-fingerprint 'ed25519:<32 hex>' --remote-tier libraries
 ```
 
 ### Presets Explained (`auto`, `dev`, `ci`)
@@ -816,8 +949,9 @@ epicenter store evict --work-dir agent-1 --yes
 | `epicenter setup --linker auto\|system\|lld\|wild\|mold\|gold` | Configure linker flags in global Cargo config |
 | `epicenter setup --memory <SIZE>` | Set RAM budget (e.g. `16GiB`) for `2 GiB/job` concurrency calculation |
 | `epicenter setup --cargo-home PATH\|default` | Set or clear the global absolute `CARGO_HOME` used by `exec` |
-| `epicenter setup --remote-url URL --remote-key HEX\|FILE [--remote-tier libraries\|full]` | Pin a remote endpoint and publisher key in the global `[remote]` table |
+| `epicenter setup --remote-url URL [--remote-key-fingerprint FP \| --remote-key HEX\|FILE \| --publisher-key-file SEED] [--remote-tier libraries\|full]` | Pin a remote endpoint and publisher fingerprint/key in the global `[remote]` table (first use needs `--trust-on-first-use` on a private `s3://` endpoint) |
 | `epicenter setup --remote-off` | Remove the global `[remote]` policy table |
+| `epicenter store key show` | Derive and print the public key and fingerprint from a seed file, environment or managed state (never the seed) |
 | `epicenter setup --write-profile [--dev-debug full\|line\|none]` | Write recommended profile settings to workspace `Cargo.toml` (with backup) |
 | `epicenter setup --measure` | Run a calibration `cargo build` after setup to record wall time and peak RSS |
 | `epicenter setup --wrapper kache\|sccache\|none` | Configure an external `rustc-wrapper` |

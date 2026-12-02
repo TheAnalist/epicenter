@@ -1,0 +1,115 @@
+name: aws-live
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: aws-live-${{ vars.S3_BUCKET }}-${{ vars.S3_PREFIX }}
+  cancel-in-progress: false
+
+jobs:
+  publish:
+    name: publish via OIDC write role
+    runs-on: ubuntu-latest
+    environment: aws-live
+    timeout-minutes: 90
+    permissions:
+      contents: read
+      id-token: write
+    outputs:
+      prefix: ${{ steps.live.outputs.prefix }}
+      public_key: ${{ steps.live.outputs.public_key }}
+    env:
+      CARGO_HOME: /home/runner/.cargo
+      CARGO_TERM_COLOR: always
+      S3_BUCKET: ${{ vars.S3_BUCKET }}
+      S3_PREFIX: ${{ vars.S3_PREFIX }}
+      AWS_REGION: ${{ vars.AWS_REGION }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc # master
+        with:
+          toolchain: 1.91.0
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          workspaces: .
+          cache-targets: false
+          cache-on-failure: false
+      - name: Build epicenter
+        run: cargo build --release --locked --manifest-path Cargo.toml
+      - uses: aws-actions/configure-aws-credentials@45666896f5d8e0f10ae255413f3a4cdd03bdc8f5 # v6.3.1
+        with:
+          role-to-assume: ${{ vars.AWS_PUBLISH_ROLE_ARN }}
+          aws-region: ${{ vars.AWS_REGION }}
+          role-session-name: epicenter-aws-live-publish
+      - id: live
+        name: Publish twice and verify the sequence
+        run: bash scripts/aws-live.sh publish
+        env:
+          EPICENTER_BIN: ${{ github.workspace }}/target/release/epicenter
+          GITHUB_RUN_ID: ${{ github.run_id }}
+
+  reader:
+    name: read-only fetch via OIDC read role
+    needs: publish
+    runs-on: ubuntu-latest
+    environment: aws-live
+    timeout-minutes: 60
+    permissions:
+      contents: read
+      id-token: write
+    env:
+      CARGO_HOME: /home/runner/.cargo
+      CARGO_TERM_COLOR: always
+      S3_BUCKET: ${{ vars.S3_BUCKET }}
+      AWS_REGION: ${{ vars.AWS_REGION }}
+      EPICENTER_REMOTE_KEY: ${{ needs.publish.outputs.public_key }}
+      PREFIX: ${{ needs.publish.outputs.prefix }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc # master
+        with:
+          toolchain: 1.91.0
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          workspaces: .
+          cache-targets: false
+          cache-on-failure: false
+      - name: Build epicenter
+        run: cargo build --release --locked --manifest-path Cargo.toml
+      - uses: aws-actions/configure-aws-credentials@45666896f5d8e0f10ae255413f3a4cdd03bdc8f5 # v6.3.1
+        with:
+          role-to-assume: ${{ vars.AWS_READ_ROLE_ARN }}
+          aws-region: ${{ vars.AWS_REGION }}
+          role-session-name: epicenter-aws-live-reader
+      - name: Fetch as reader and reject writes
+        run: bash scripts/aws-live.sh reader
+        env:
+          EPICENTER_BIN: ${{ github.workspace }}/target/release/epicenter
+
+  cleanup:
+    name: cleanup live prefixes
+    needs: [publish, reader]
+    if: always() && needs.publish.outputs.prefix != ''
+    runs-on: ubuntu-latest
+    environment: aws-live
+    timeout-minutes: 20
+    permissions:
+      contents: read
+      id-token: write
+    env:
+      S3_BUCKET: ${{ vars.S3_BUCKET }}
+      AWS_REGION: ${{ vars.AWS_REGION }}
+      PREFIX: ${{ needs.publish.outputs.prefix }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: aws-actions/configure-aws-credentials@45666896f5d8e0f10ae255413f3a4cdd03bdc8f5 # v6.3.1
+        with:
+          role-to-assume: ${{ vars.AWS_PUBLISH_ROLE_ARN }}
+          aws-region: ${{ vars.AWS_REGION }}
+          role-session-name: epicenter-aws-live-cleanup
+      - name: Remove the throwaway prefixes
+        run: bash scripts/aws-live.sh cleanup

@@ -14,11 +14,11 @@ use clap::Parser;
 
 use epicenter_cli::{config, job, paths, settings, util, vault};
 
-use args::{Cli, Command, StoreCommand};
+use args::{Cli, Command, KeyCommand, StoreCommand};
 use build::{cmd_compact, cmd_doctor, cmd_exec, cmd_overlap, cmd_prune, cmd_status};
 use remote::{cmd_fetch, cmd_publish, cmd_restore};
 use setup::{cmd_setup, cmd_setup_revert};
-use store::{cmd_evict, cmd_harvest, cmd_vault, cmd_verify};
+use store::{cmd_evict, cmd_harvest, cmd_key_show, cmd_vault, cmd_verify};
 
 /// A `setup --revert` request, resolved before any policy is loaded so a
 /// malformed current policy cannot block restoring its backup.
@@ -131,6 +131,9 @@ fn cmd_store(command: StoreCommand, settings: &settings::Settings) -> Result<()>
         StoreCommand::Overlap(args) => cmd_overlap(&args),
         StoreCommand::Compact(args) => cmd_compact(&args),
         StoreCommand::Fetch(args) => cmd_fetch(&args, settings),
+        StoreCommand::Key { command } => match command {
+            KeyCommand::Show(args) => cmd_key_show(&args, settings),
+        },
         StoreCommand::Publish(args) => cmd_publish(&args, settings),
     }
 }
@@ -152,22 +155,46 @@ pub(super) fn configured_remote(
     settings: &settings::Settings,
 ) -> Result<Option<settings::RemotePolicy>> {
     match settings.remote() {
-        Ok(policy) => Ok(Some(policy)),
+        Ok(policy) => {
+            if let Some(url) = policy.url.as_deref()
+                && !policy.enabled
+            {
+                eprintln!(
+                    "  {} remote {url} has no publisher pin; run `epicenter setup \
+                     --remote-url {url} --remote-key-fingerprint <ed25519:...>` once",
+                    util::warn(util::GLYPH_WARN)
+                );
+            }
+            Ok(Some(policy))
+        }
         Err(err) => {
             // A project can set a forbidden `[remote]` field. The global pin
             // still decides which imported units may be seeded, so keep it.
-            let pin = settings.global_remote_key_id()?;
+            let pin = settings.global_remote_pin()?;
             match &pin {
-                Some(key) => eprintln!(
-                    "  {} remote policy invalid ({err:#}); keeping publisher pin {key}",
-                    util::warn(util::GLYPH_WARN)
-                ),
+                Some(policy) => {
+                    let pin = policy
+                        .key_id
+                        .as_deref()
+                        .or(policy.publisher_key_fingerprint.as_deref())
+                        .or_else(|| {
+                            policy
+                                .publisher_key_fingerprints
+                                .first()
+                                .map(String::as_str)
+                        })
+                        .unwrap_or("configured");
+                    eprintln!(
+                        "  {} remote policy invalid ({err:#}); keeping publisher pin {pin}",
+                        util::warn(util::GLYPH_WARN)
+                    );
+                }
                 None => eprintln!(
                     "  {} remote policy ignored: {err:#}",
                     util::warn(util::GLYPH_WARN)
                 ),
             }
-            Ok(pin.map(settings::RemotePolicy::pin_only))
+            Ok(pin)
         }
     }
 }

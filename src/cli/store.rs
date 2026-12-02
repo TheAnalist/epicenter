@@ -1,10 +1,51 @@
 use anyhow::Result;
 
 use epicenter_cli::util::metadata_nofollow;
-use epicenter_cli::{config, exec, status, util, vault};
+use epicenter_cli::{config, exec, remote, settings, status, util, vault};
 
-use super::args::EvictArgs;
+use super::args::{EvictArgs, KeyShowArgs};
 use super::label;
+
+/// Print the publisher public key and fingerprint derived from the first
+/// available seed source. The seed itself is never read back out or printed.
+pub(super) fn cmd_key_show(args: &KeyShowArgs, settings: &settings::Settings) -> Result<()> {
+    print!("{}", key_show_text(args, settings)?);
+    Ok(())
+}
+
+/// The exact body `store key show` prints; kept separate so a test can assert
+/// the rendered output never contains the seed.
+pub(super) fn key_show_text(args: &KeyShowArgs, settings: &settings::Settings) -> Result<String> {
+    let (public_key, fingerprint) =
+        match remote::external_publisher_key(args.publisher_key_file.as_deref())? {
+            Some(info) => (info.public_key, info.fingerprint),
+            None => managed_key_info(args, settings)?,
+        };
+    Ok(format!(
+        "  {} {}\n  {} {}\n",
+        label("public key"),
+        public_key,
+        label("fingerprint"),
+        fingerprint
+    ))
+}
+
+/// Managed state is keyed by endpoint; read the active public half directly.
+/// A missing pointer is not an error: the operator may inspect a fresh state.
+fn managed_key_info(args: &KeyShowArgs, settings: &settings::Settings) -> Result<(String, String)> {
+    let policy = settings.remote()?;
+    let url = policy.url.as_deref().ok_or_else(|| {
+        anyhow::anyhow!("no remote endpoint configured for managed publisher state")
+    })?;
+    let info = remote::publisher_key_info(None, Some(url), args.publisher_state.as_deref())?
+        .ok_or_else(|| {
+            anyhow::anyhow!(
+                "managed publisher state has no key; mount the state directory or use \
+                 --publisher-key-file"
+            )
+        })?;
+    Ok((info.public_key, info.fingerprint))
+}
 
 pub(super) fn cmd_evict(args: &EvictArgs) -> Result<()> {
     let opts = epicenter_cli::evict::Options {

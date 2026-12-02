@@ -1,8 +1,11 @@
 use super::super::*;
 use super::support::*;
+use crate::fingerprint::UnitLayout;
 use crate::settings::RemoteTier;
 use anyhow::Result;
 use std::fs;
+use std::path::{Path, PathBuf};
+use std::time::Duration;
 
 #[test]
 fn tier_gate_rejects_executables_in_libraries() -> Result<()> {
@@ -412,6 +415,444 @@ fn upload_plan_replaces_the_pointer_last() -> Result<()> {
             .expect("pointer")
             .mode,
         UploadMode::Replace
+    );
+    Ok(())
+}
+
+fn seed_file(root: &Path, name: &str, byte: u8) -> Result<PathBuf> {
+    let path = root.join(name);
+    let text = crate::vault::hex_encode(&[byte; 32]);
+    crate::util::write_atomic_private(&path, text.as_bytes())?;
+    Ok(path)
+}
+
+fn publish_request<'a>(
+    store: &'a Path,
+    cwd: &'a Path,
+    out: &'a Path,
+    state: &'a Path,
+    lock: &'a Path,
+    seed: Option<&'a Path>,
+) -> PublishRequest<'a> {
+    PublishRequest {
+        store_root: store,
+        cwd,
+        url: "s3://bucket/prefix",
+        reader_url: "s3://bucket/prefix",
+        tier: RemoteTier::Libraries,
+        generation: Some("gen"),
+        profile: Some("debug"),
+        selector: None,
+        sequence: None,
+        current: None,
+        reset_sequence: false,
+        allow_staged_pointer: false,
+        valid_for: Duration::from_secs(3_600),
+        source_commit: "0123456789abcdef0123456789abcdef01234567",
+        ci_job: "ci/test",
+        notes: "",
+        expect_key_id: None,
+        rotate_key: false,
+        publisher_state: Some(state),
+        out_dir: Some(out),
+        lockfile: Some(lock),
+        publisher_key_file: seed,
+        previous_fingerprint: None,
+        expect_fingerprint: None,
+    }
+}
+
+fn store_fixture(temp: &Path) -> Result<(PathBuf, PathBuf)> {
+    let store = temp.join("store");
+    let generation = "gen";
+    let name = "serde-0011223344556677";
+    let unit_dir = store.join(generation).join("units").join(name);
+    fs::create_dir_all(&unit_dir)?;
+
+    let json = br#"{"rustc":1,"features":"[]","declared_features":"[]","target":2,"profile":3,"path":4,"config":5,"deps":[],"rustflags":[],"compile_kind":0}"#;
+    let memo = b"aabbccddeeff0011";
+    let rlib = b"rlib";
+    fs::write(unit_dir.join("lib-serde.json"), json)?;
+    fs::write(unit_dir.join("lib-serde"), memo)?;
+    fs::write(unit_dir.join("libserde.rlib"), rlib)?;
+
+    let files = vec![
+        crate::vault::FileEntry {
+            path: "lib-serde.json".to_string(),
+            dest: format!(".fingerprint/{name}/lib-serde.json"),
+            size: json.len() as u64,
+            sha256: sha256_hex(json),
+            role: "fingerprint".to_string(),
+            object: None,
+        },
+        crate::vault::FileEntry {
+            path: "lib-serde".to_string(),
+            dest: format!(".fingerprint/{name}/lib-serde"),
+            size: memo.len() as u64,
+            sha256: sha256_hex(memo),
+            role: "memo".to_string(),
+            object: None,
+        },
+        crate::vault::FileEntry {
+            path: "libserde.rlib".to_string(),
+            dest: "deps/libserde.rlib".to_string(),
+            size: rlib.len() as u64,
+            sha256: sha256_hex(rlib),
+            role: "artifact".to_string(),
+            object: None,
+        },
+    ];
+    let manifest = crate::vault::Manifest {
+        parity_key: generation.to_string(),
+        toolchain: "rustc 1.91.0 (test)".to_string(),
+        created: 1,
+        updated: 1,
+        units: vec![crate::vault::UnitEntry {
+            origin: None,
+            name: name.to_string(),
+            profile: "debug".to_string(),
+            memo: "lib-serde".to_string(),
+            hash: "aabbccddeeff0011".to_string(),
+            version: Some("1.0.0".to_string()),
+            stamp: 1,
+            layout: Some(UnitLayout::Classic),
+            superseded: Vec::new(),
+            files,
+        }],
+        mac: String::new(),
+        signature: String::new(),
+    };
+    crate::vault::save_manifest(&store, generation, &manifest)?;
+
+    let lock_path = temp.join("Cargo.lock");
+    fs::write(
+        &lock_path,
+        "version = 4\n\n[[package]]\nname = \"serde\"\nversion = \"1.0.0\"\n\
+         source = \"registry+https://github.com/rust-lang/crates.io-index\"\n\
+         checksum = \"abababababababababababababababababababababababababababababababab\"\n",
+    )?;
+    Ok((store, lock_path))
+}
+
+#[test]
+fn two_fresh_publishes_with_the_same_seed_keep_the_id_and_increment() -> Result<()> {
+    let _env = super::super::publish::env_lock();
+    let temp = tempfile::tempdir()?;
+    let (store, lock_path) = store_fixture(temp.path())?;
+    let seed = seed_file(temp.path(), "seed", 7)?;
+    let key = signing_key(7);
+    let fingerprint = publisher_fingerprint(&public_key(&key))?;
+
+    let out_a = temp.path().join("out-a");
+    let state_a = temp.path().join("state-a");
+    let first = publish(&publish_request(
+        &store,
+        temp.path(),
+        &out_a,
+        &state_a,
+        &lock_path,
+        Some(&seed),
+    ))?;
+    assert_eq!(first.index.pointer().sequence, 1);
+    assert_eq!(
+        first.index.pointer().key_id,
+        crate::settings::remote_key_id(&public_key(&key))?
+    );
+    assert_eq!(first.fingerprint, fingerprint);
+    assert_eq!(first.key_source, "file");
+    assert!(first.external_key);
+    assert!(!first.identity_created);
+    assert!(
+        !fs::read_dir(&state_a)?.any(|entry| entry
+            .map(|entry| entry.file_name().to_string_lossy().ends_with(".key"))
+            .unwrap_or(false)),
+        "an external seed must not write a managed key"
+    );
+
+    let current = RemotePointer {
+        pointer: first.index.pointer().clone(),
+        etag: None,
+    };
+    let out_b = temp.path().join("out-b");
+    let state_b = temp.path().join("state-b");
+    let mut second = publish_request(
+        &store,
+        temp.path(),
+        &out_b,
+        &state_b,
+        &lock_path,
+        Some(&seed),
+    );
+    second.current = Some(&current);
+    let second = publish(&second)?;
+    assert_eq!(second.index.pointer().sequence, 2);
+    assert_eq!(second.index.pointer().key_id, first.index.pointer().key_id);
+    assert_eq!(second.fingerprint, fingerprint);
+    Ok(())
+}
+
+#[test]
+fn a_different_seed_without_rotation_flags_is_refused() -> Result<()> {
+    let _env = super::super::publish::env_lock();
+    let temp = tempfile::tempdir()?;
+    let (store, lock_path) = store_fixture(temp.path())?;
+    let seed_a = seed_file(temp.path(), "seed-a", 7)?;
+    let seed_b = seed_file(temp.path(), "seed-b", 8)?;
+    let out_a = temp.path().join("out-a");
+    let state_a = temp.path().join("state-a");
+    let first = publish(&publish_request(
+        &store,
+        temp.path(),
+        &out_a,
+        &state_a,
+        &lock_path,
+        Some(&seed_a),
+    ))?;
+    let current = RemotePointer {
+        pointer: first.index.pointer().clone(),
+        etag: None,
+    };
+
+    let out_b = temp.path().join("out-b");
+    let state_b = temp.path().join("state-b");
+    let mut request = publish_request(
+        &store,
+        temp.path(),
+        &out_b,
+        &state_b,
+        &lock_path,
+        Some(&seed_b),
+    );
+    request.current = Some(&current);
+    let err = publish(&request)
+        .err()
+        .expect("a key change needs explicit rotation flags");
+    let text = format!("{err:#}");
+    assert!(text.contains("different publisher key"), "{text}");
+    assert!(
+        !text.contains(&crate::vault::hex_encode(&[8u8; 32])),
+        "{text}"
+    );
+    assert!(!out_b.join(INDEX_FILE).exists());
+    Ok(())
+}
+
+#[test]
+fn external_rotation_overlaps_the_old_and_new_fingerprints() -> Result<()> {
+    let _env = super::super::publish::env_lock();
+    let temp = tempfile::tempdir()?;
+    let (store, lock_path) = store_fixture(temp.path())?;
+    let seed_a = seed_file(temp.path(), "seed-a", 7)?;
+    let seed_b = seed_file(temp.path(), "seed-b", 8)?;
+    let key_a = signing_key(7);
+    let key_b = signing_key(8);
+    let public_b = public_key(&key_b);
+    let fingerprint_b = publisher_fingerprint(&public_b)?;
+    let (previous, expected) = (public_key(&key_a), fingerprint_b.clone());
+
+    let out_a = temp.path().join("out-a");
+    let state_a = temp.path().join("state-a");
+    let first = publish(&publish_request(
+        &store,
+        temp.path(),
+        &out_a,
+        &state_a,
+        &lock_path,
+        Some(&seed_a),
+    ))?;
+    let current = RemotePointer {
+        pointer: first.index.pointer().clone(),
+        etag: None,
+    };
+
+    let out_b = temp.path().join("out-b");
+    let state_b = temp.path().join("state-b");
+    let mut rotate = publish_request(
+        &store,
+        temp.path(),
+        &out_b,
+        &state_b,
+        &lock_path,
+        Some(&seed_b),
+    );
+    rotate.current = Some(&current);
+    rotate.previous_fingerprint = Some(&previous);
+    rotate.expect_fingerprint = Some(&expected);
+    let rotated = publish(&rotate)?;
+    assert_eq!(rotated.index.pointer().sequence, 2);
+    assert_eq!(
+        rotated.index.pointer().key_id,
+        crate::settings::remote_key_id(&public_b)?
+    );
+    assert_eq!(rotated.fingerprint, fingerprint_b);
+    assert_eq!(rotated.index.pointer().public_key, public_b);
+
+    // The new key continues the sequence like any ordinary publish.
+    let rotated_current = RemotePointer {
+        pointer: rotated.index.pointer().clone(),
+        etag: None,
+    };
+    let out_c = temp.path().join("out-c");
+    let state_c = temp.path().join("state-c");
+    let mut next = publish_request(
+        &store,
+        temp.path(),
+        &out_c,
+        &state_c,
+        &lock_path,
+        Some(&seed_b),
+    );
+    next.current = Some(&rotated_current);
+    let next = publish(&next)?;
+    assert_eq!(next.index.pointer().sequence, 3);
+    assert_eq!(next.index.pointer().key_id, rotated.index.pointer().key_id);
+    Ok(())
+}
+
+#[test]
+fn expect_key_id_rejects_the_short_display_id() -> Result<()> {
+    let _env = super::super::publish::env_lock();
+    let temp = tempfile::tempdir()?;
+    let (store, lock_path) = store_fixture(temp.path())?;
+    let seed = seed_file(temp.path(), "seed", 7)?;
+    let key = signing_key(7);
+    let full = public_key(&key);
+    let fingerprint = publisher_fingerprint(&full)?;
+
+    let out = temp.path().join("out");
+    let state = temp.path().join("state");
+    let short = "ed25519:0123456789abcdef";
+    let mut request = publish_request(&store, temp.path(), &out, &state, &lock_path, Some(&seed));
+    request.expect_key_id = Some(short);
+    let err = publish(&request)
+        .err()
+        .expect("a 16-hex display id is not a pin");
+    let text = format!("{err:#}");
+    assert!(text.contains("display label"), "{text}");
+
+    let out_full = temp.path().join("out-full");
+    let mut full_request = publish_request(
+        &store,
+        temp.path(),
+        &out_full,
+        &state,
+        &lock_path,
+        Some(&seed),
+    );
+    full_request.expect_key_id = Some(&full);
+    assert!(publish(&full_request).is_ok());
+
+    let out_fp = temp.path().join("out-fp");
+    let mut fp_request = publish_request(
+        &store,
+        temp.path(),
+        &out_fp,
+        &state,
+        &lock_path,
+        Some(&seed),
+    );
+    fp_request.expect_key_id = Some(&fingerprint);
+    assert!(publish(&fp_request).is_ok());
+    Ok(())
+}
+
+#[test]
+fn seed_material_never_appears_in_errors_or_outcomes() -> Result<()> {
+    let _env = super::super::publish::env_lock();
+    let temp = tempfile::tempdir()?;
+    let (store, lock_path) = store_fixture(temp.path())?;
+
+    let bad = temp.path().join("bad-seed");
+    let bad_text = "ab".repeat(31);
+    crate::util::write_atomic_private(&bad, bad_text.as_bytes())?;
+    let out = temp.path().join("out");
+    let state = temp.path().join("state");
+    let err = publish(&publish_request(
+        &store,
+        temp.path(),
+        &out,
+        &state,
+        &lock_path,
+        Some(&bad),
+    ))
+    .err()
+    .expect("a short seed must be refused");
+    let text = format!("{err:#}");
+    assert!(text.contains("64 hex"), "{text}");
+    assert!(!text.contains(&bad_text), "{text}");
+
+    let seed = seed_file(temp.path(), "seed", 7)?;
+    let outcome = publish(&publish_request(
+        &store,
+        temp.path(),
+        &out,
+        &state,
+        &lock_path,
+        Some(&seed),
+    ))?;
+    let seed_hex = crate::vault::hex_encode(&[7u8; 32]);
+    assert_ne!(outcome.public_key, seed_hex);
+    assert_ne!(outcome.fingerprint, seed_hex);
+    assert!(!outcome.public_key.contains(&seed_hex));
+    Ok(())
+}
+
+#[test]
+fn a_seed_file_inside_staging_is_refused() -> Result<()> {
+    let temp = tempfile::tempdir()?;
+    let (store, lock_path) = store_fixture(temp.path())?;
+    let out = temp.path().join("out");
+    fs::create_dir_all(&out)?;
+    let seed = seed_file(&out, "seed", 7)?;
+    let err = match publish(&publish_request(
+        &store,
+        temp.path(),
+        &out,
+        &temp.path().join("publisher"),
+        &lock_path,
+        Some(&seed),
+    )) {
+        Ok(_) => panic!("a seed inside the staging directory must be refused"),
+        Err(err) => err,
+    };
+    assert!(format!("{err:#}").contains("staging directory"), "{err:#}");
+    assert!(!out.join(super::super::INDEX_FILE).exists());
+    Ok(())
+}
+
+#[test]
+fn managed_rotation_rejects_an_expectation_before_staging() -> Result<()> {
+    let temp = tempfile::tempdir()?;
+    let (store, lock_path) = store_fixture(temp.path())?;
+    let publisher_state = temp.path().join("publisher");
+    let out = temp.path().join("out");
+    let mut request = publish_request(
+        &store,
+        temp.path(),
+        &out,
+        &publisher_state,
+        &lock_path,
+        None,
+    );
+    request.rotate_key = true;
+    let expected = publisher_fingerprint(&public_key(&signing_key(7)))?;
+    request.expect_fingerprint = Some(&expected);
+    let err = match publish(&request) {
+        Ok(_) => panic!("a staged rotation with a pin must be refused"),
+        Err(err) => err,
+    };
+    assert!(format!("{err:#}").contains("cannot be combined"), "{err:#}");
+    let keys = fs::read_dir(&publisher_state)
+        .map(|entries| {
+            entries
+                .flatten()
+                .filter(|entry| entry.file_name().to_string_lossy().contains(".key"))
+                .count()
+        })
+        .unwrap_or(0);
+    assert_eq!(
+        keys, 0,
+        "no candidate is written before the flags are validated"
     );
     Ok(())
 }

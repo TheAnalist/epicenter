@@ -834,6 +834,10 @@ pub fn run(store_root: &Path, work_root: &Path, opts: &Options<'_>) -> Result<i3
     write_record(work_root, &job_id, &record)?;
 
     let pinned_key_id = opts.remote.and_then(|policy| policy.key_id.as_deref());
+    let pinned_fingerprints = opts
+        .remote
+        .map(|policy| policy.publisher_key_fingerprints.as_slice())
+        .unwrap_or(&[]);
     let mut restore = vault::restore_with(
         &work_dir,
         store_root,
@@ -845,6 +849,7 @@ pub fn run(store_root: &Path, work_root: &Path, opts: &Options<'_>) -> Result<i3
         false,
         opts.link,
         pinned_key_id,
+        pinned_fingerprints,
     )?;
     if let Some(cache_store) = remote_fetch
         .as_ref()
@@ -861,6 +866,7 @@ pub fn run(store_root: &Path, work_root: &Path, opts: &Options<'_>) -> Result<i3
             false,
             opts.link,
             pinned_key_id,
+            pinned_fingerprints,
         )?;
         restore.merge_secondary(overlay);
         // The cache layer is a real overlay: the main store's "empty

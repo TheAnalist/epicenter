@@ -104,6 +104,11 @@ pub struct UnitOrigin {
     pub endpoint: String,
     /// Publisher key id (`ed25519:<16 hex>`) that signed that index.
     pub key_id: String,
+    /// Full 128-bit fingerprint (`ed25519:<32 hex>`) of the signer. Absent in
+    /// manifests written before fingerprint provenance; such a remote entry
+    /// cannot satisfy a fingerprint pin.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fingerprint: Option<String>,
 }
 
 impl UnitOrigin {
@@ -125,6 +130,15 @@ impl UnitOrigin {
             hex.len() == 16 && hex.bytes().all(|byte| byte.is_ascii_hexdigit()),
             "stored unit origin has an invalid publisher key id"
         );
+        if let Some(fingerprint) = &self.fingerprint {
+            let hex = fingerprint
+                .strip_prefix("ed25519:")
+                .context("stored unit origin fingerprint must start with `ed25519:`")?;
+            ensure!(
+                hex.len() == 32 && hex.bytes().all(|byte| byte.is_ascii_hexdigit()),
+                "stored unit origin has an invalid publisher fingerprint"
+            );
+        }
         Ok(())
     }
 }

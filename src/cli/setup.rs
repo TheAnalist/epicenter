@@ -1,12 +1,24 @@
+use std::io::{IsTerminal, Write};
 use std::path::{Path, PathBuf};
 use std::time::Instant;
 
 use anyhow::{Context, Result};
 
-use epicenter_cli::{config, exec, paths, profile, settings, util};
+use epicenter_cli::{config, exec, paths, profile, remote, settings, util};
 
 use super::args::{SetupArgs, WrapperArg};
 use super::label;
+
+/// The endpoint this run validates against. A configured endpoint always wins;
+/// an environment URL is visible only while an environment pin governs the
+/// shell, so it is never promoted to trusted setup state on its own.
+fn effective_remote_url<'a>(
+    configured_url: Option<&'a str>,
+    env_pin: bool,
+    env_url: Option<&'a str>,
+) -> Option<&'a str> {
+    configured_url.or(if env_pin { env_url } else { None })
+}
 
 fn resolve_remote_key_arg(raw: &str) -> Result<String> {
     let trimmed = raw.trim();
@@ -21,6 +33,201 @@ fn resolve_remote_key_arg(raw: &str) -> Result<String> {
         .find(|line| !line.is_empty())
         .context("remote public key file is empty")?;
     settings::normalize_remote_publisher_key(key)
+}
+
+/// Resolve the pin a setup run should persist. `Ok((key, fingerprint))` holds
+/// at most one; first use fetches only when no pin is configured anywhere.
+fn resolve_remote_pin(
+    args: &SetupArgs,
+    url: Option<&str>,
+    settings: &settings::Settings,
+) -> Result<(Option<String>, Option<String>)> {
+    if let Some(path) = args.publisher_key_file.as_deref() {
+        let info = remote::external_publisher_key(Some(path))?
+            .context("deriving the publisher pin from --publisher-key-file")?;
+        return Ok((None, Some(info.fingerprint)));
+    }
+    if let Some(raw) = args.remote_key.as_deref() {
+        return Ok((Some(resolve_remote_key_arg(raw)?), None));
+    }
+    if let Some(raw) = args.remote_key_fingerprint.as_deref() {
+        return Ok((None, Some(remote::normalize_publisher_fingerprint(raw)?)));
+    }
+    if args.remote_off {
+        return Ok((None, None));
+    }
+    // An environment pin already governs this shell. Never turn the endpoint's
+    // carried key into a persistent global pin behind that override.
+    if settings::environment_remote_pin()? {
+        return Ok((None, None));
+    }
+    let existing_anchor = settings.global_remote().is_some_and(|remote| {
+        remote.publisher_key.is_some()
+            || remote.publisher_key_fingerprint.is_some()
+            || !remote.publisher_key_fingerprints.is_empty()
+    });
+    if existing_anchor {
+        return Ok((None, None));
+    }
+    let Some(url) = url else {
+        return Ok((None, None));
+    };
+    if args.require_pin {
+        anyhow::bail!(
+            "--require-pin needs a pinned publisher: pass --remote-key-fingerprint, \
+             --remote-key, or --publisher-key-file"
+        );
+    }
+    Ok((None, Some(first_use_fingerprint(url, args, settings)?)))
+}
+
+/// First use is only safe on an authenticated private endpoint: fetch the
+/// pointer, self-verify its embedded key and signature, show the fingerprint,
+/// then persist it only after explicit acceptance.
+fn first_use_fingerprint(
+    url: &str,
+    args: &SetupArgs,
+    settings: &settings::Settings,
+) -> Result<String> {
+    if !url.starts_with("s3://") {
+        anyhow::bail!(
+            "anonymous/shared endpoints require a pre-pinned publisher; pass \
+             --remote-key-fingerprint or --remote-key"
+        );
+    }
+    // The scheme alone cannot prove that this prefix is private or writable
+    // only by the intended publisher. First use needs an explicit assertion.
+    if !args.trust_on_first_use {
+        anyhow::bail!(
+            "first use cannot verify that {url} is private; after confirming only the intended \
+             publisher can write it, pass --trust-on-first-use, or pass \
+             --remote-key-fingerprint from a trusted channel"
+        );
+    }
+    let mut policy = settings.remote()?;
+    policy.url = Some(url.to_string());
+    policy.transport = settings::RemoteTransport::S3;
+    policy.region = settings::aws_region();
+    policy.enabled = true;
+    let fetched = fetch_first_use_pointer(&policy)?
+        .context("no published index at this endpoint; publish first")?;
+    let pointer: remote::IndexPointer =
+        serde_json::from_slice(&fetched.bytes).context("parsing the remote index pointer")?;
+    pointer.verify_self(util::now_secs())?;
+    let fingerprint = remote::publisher_fingerprint(&pointer.public_key)?;
+    println!("  {} {}", label("publisher fingerprint"), fingerprint);
+    println!("  {} {}", label("key id"), pointer.key_id);
+    if !confirm_first_use(args)? {
+        anyhow::bail!("publisher pin was not accepted");
+    }
+    Ok(fingerprint)
+}
+
+/// Fetch the first-use pointer without touching the network in tests.
+fn fetch_first_use_pointer(
+    policy: &settings::RemotePolicy,
+) -> Result<Option<remote::FetchedPointer>> {
+    #[cfg(test)]
+    if let Some(pointer) = probe_pointer() {
+        return Ok(pointer.map(|bytes| remote::FetchedPointer { bytes, etag: None }));
+    }
+    remote::source_for(policy)?.fetch_pointer_optional()
+}
+
+fn confirm_first_use(args: &SetupArgs) -> Result<bool> {
+    #[cfg(test)]
+    if let Some((interactive, ci, answer)) = probe_prompt() {
+        return decide_first_use(args, interactive, ci, || Ok(answer));
+    }
+    decide_first_use(
+        args,
+        std::io::stdin().is_terminal(),
+        settings::ci_environment(),
+        prompt_trust,
+    )
+}
+
+/// CI must never prompt or trust on first use: only an explicit `--yes` may
+/// accept the pin there.
+fn decide_first_use(
+    args: &SetupArgs,
+    interactive: bool,
+    ci: bool,
+    ask: impl FnOnce() -> Result<bool>,
+) -> Result<bool> {
+    if args.yes {
+        return Ok(true);
+    }
+    if ci {
+        anyhow::bail!("first-use publisher pin needs --yes in CI; refusing to prompt for trust");
+    }
+    if args.trust_on_first_use {
+        return Ok(true);
+    }
+    if !interactive {
+        anyhow::bail!(
+            "first-use publisher pin needs --yes in a non-interactive run \
+             (or --trust-on-first-use outside CI)"
+        );
+    }
+    ask()
+}
+
+fn prompt_trust() -> Result<bool> {
+    print!("  Trust this publisher? [y/N] ");
+    std::io::stdout().flush()?;
+    let mut line = String::new();
+    std::io::stdin().read_line(&mut line)?;
+    Ok(matches!(
+        line.trim().to_ascii_lowercase().as_str(),
+        "y" | "yes"
+    ))
+}
+
+/// First-use facts a test injects instead of the network and a real prompt.
+#[cfg(test)]
+#[derive(Clone)]
+pub(super) struct FirstUseProbe {
+    /// `None` means no published index at the endpoint.
+    pub(super) pointer: Option<Vec<u8>>,
+    pub(super) interactive: bool,
+    pub(super) ci: bool,
+    /// What an interactive prompt would answer.
+    pub(super) answer: bool,
+}
+
+#[cfg(test)]
+thread_local! {
+    static FIRST_USE_PROBE: std::cell::RefCell<Option<FirstUseProbe>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+/// Run `f` with `probe` installed on this thread, then restore the real path.
+#[cfg(test)]
+pub(super) fn with_first_use_probe<R>(probe: FirstUseProbe, f: impl FnOnce() -> R) -> R {
+    struct Reset;
+    impl Drop for Reset {
+        fn drop(&mut self) {
+            FIRST_USE_PROBE.with(|slot| *slot.borrow_mut() = None);
+        }
+    }
+    FIRST_USE_PROBE.with(|slot| *slot.borrow_mut() = Some(probe));
+    let _reset = Reset;
+    f()
+}
+
+#[cfg(test)]
+fn probe_pointer() -> Option<Option<Vec<u8>>> {
+    FIRST_USE_PROBE.with(|slot| slot.borrow().as_ref().map(|probe| probe.pointer.clone()))
+}
+
+#[cfg(test)]
+fn probe_prompt() -> Option<(bool, bool, bool)> {
+    FIRST_USE_PROBE.with(|slot| {
+        slot.borrow()
+            .as_ref()
+            .map(|probe| (probe.interactive, probe.ci, probe.answer))
+    })
 }
 
 /// Restore setup backups without loading the current policy: a malformed
@@ -117,28 +324,43 @@ pub(super) fn cmd_setup(args: &SetupArgs, settings: &settings::Settings) -> Resu
         .as_deref()
         .map(settings::normalize_remote_url)
         .transpose()?;
-    let remote_key = args
-        .remote_key
+    let existing = settings.global_remote();
+    let configured_url = remote_url
         .as_deref()
-        .map(resolve_remote_key_arg)
-        .transpose()?;
+        .or(existing.and_then(|remote| remote.url.as_deref()));
+    // Resolve the effective URL once: a configured endpoint can trigger
+    // first-use just like an explicit --remote-url, but only the explicit
+    // override is written back. An environment URL qualifies only while an
+    // environment pin governs the shell; otherwise it stays a valid but
+    // untrusted reader override that setup must not persist or pin.
+    let env_pin =
+        !args.remote_off && configured_url.is_none() && settings::environment_remote_pin()?;
+    let env_url = if env_pin {
+        settings::environment_remote_url()?
+    } else {
+        None
+    };
+    let effective_url = effective_remote_url(configured_url, env_pin, env_url.as_deref());
+    let (remote_key, remote_key_fingerprint) = resolve_remote_pin(args, effective_url, settings)?;
     let remote_tier = args.remote_tier.map(Into::into);
     if !args.remote_off {
-        let existing = settings.global_remote();
-        let effective_url = remote_url
-            .as_deref()
-            .or(existing.and_then(|remote| remote.url.as_deref()));
-        let effective_key = remote_key
-            .as_deref()
-            .or(existing.and_then(|remote| remote.publisher_key.as_deref()));
-        if effective_url.is_some() && effective_key.is_none() {
+        let has_anchor = remote_key.is_some()
+            || remote_key_fingerprint.is_some()
+            || settings::environment_remote_pin()?
+            || existing.is_some_and(|remote| {
+                remote.publisher_key.is_some()
+                    || remote.publisher_key_fingerprint.is_some()
+                    || !remote.publisher_key_fingerprints.is_empty()
+            });
+        if effective_url.is_some() && !has_anchor {
             anyhow::bail!(
-                "--remote-url requires --remote-key (or an existing pinned key) — \
-                 obtain it from CI/admin, never from the bucket"
+                "--remote-url requires a publisher pin: pass --remote-key, \
+                 --remote-key-fingerprint, or --publisher-key-file (or accept first use \
+                 on a private authenticated endpoint)"
             );
         }
-        if effective_key.is_some() && effective_url.is_none() {
-            anyhow::bail!("--remote-key requires --remote-url");
+        if has_anchor && effective_url.is_none() {
+            anyhow::bail!("a publisher pin requires --remote-url");
         }
     }
     let opts = config::SetupOptions {
@@ -161,6 +383,7 @@ pub(super) fn cmd_setup(args: &SetupArgs, settings: &settings::Settings) -> Resu
         cargo_home: cargo_home_action,
         remote_url: remote_url.as_deref(),
         remote_key: remote_key.as_deref(),
+        remote_key_fingerprint: remote_key_fingerprint.as_deref(),
         remote_tier,
         remote_off: args.remote_off,
         dry_run: args.dry_run,
@@ -192,7 +415,11 @@ pub(super) fn cmd_setup(args: &SetupArgs, settings: &settings::Settings) -> Resu
     print_policy(&report.policy);
     if args.remote_off {
         println!("  {} off (global [remote] removed)", label("remote"));
-    } else if remote_url.is_some() || remote_key.is_some() || remote_tier.is_some() {
+    } else if remote_url.is_some()
+        || remote_key.is_some()
+        || remote_key_fingerprint.is_some()
+        || remote_tier.is_some()
+    {
         if let Some(url) = &remote_url {
             println!("  {} {}", label("remote URL"), url);
         }
@@ -201,6 +428,18 @@ pub(super) fn cmd_setup(args: &SetupArgs, settings: &settings::Settings) -> Resu
                 "  {} {} (pinned; share via CI/admin, never the bucket)",
                 label("remote key"),
                 settings::remote_key_id(key)?
+            );
+            println!(
+                "  {} {}",
+                label("fingerprint"),
+                settings::remote_key_fingerprint(key)?
+            );
+        }
+        if let Some(fingerprint) = &remote_key_fingerprint {
+            println!(
+                "  {} {} (pinned; share via CI/admin, never the bucket)",
+                label("fingerprint"),
+                fingerprint
             );
         }
         if let Some(tier) = remote_tier {
@@ -577,4 +816,167 @@ fn print_diff(path: &std::path::Path, before: Option<&str>, after: &str) {
     }
     println!("{} {}", util::dim("---"), path.display());
     print!("{}", util::line_diff(before, after));
+}
+
+#[cfg(test)]
+mod first_use_tests {
+    use super::*;
+    use clap::Parser;
+
+    use super::super::args::{Cli, Command};
+
+    fn setup_args(extra: &[&str]) -> SetupArgs {
+        let mut argv = vec!["epicenter", "setup"];
+        argv.extend_from_slice(extra);
+        match Cli::try_parse_from(argv).unwrap().command {
+            Command::Setup(args) => args,
+            _ => unreachable!("parsed a setup command"),
+        }
+    }
+
+    fn hex(bytes: &[u8]) -> String {
+        bytes.iter().map(|byte| format!("{byte:02x}")).collect()
+    }
+
+    #[test]
+    fn environment_url_is_effective_only_with_an_environment_pin() {
+        assert_eq!(
+            effective_remote_url(None, false, Some("s3://env/prefix")),
+            None,
+            "an untrusted environment URL must stay invalid on its own"
+        );
+        assert_eq!(
+            effective_remote_url(None, true, Some("s3://env/prefix")),
+            Some("s3://env/prefix")
+        );
+        assert_eq!(
+            effective_remote_url(Some("s3://explicit/prefix"), true, Some("s3://env/prefix")),
+            Some("s3://explicit/prefix"),
+            "the configured URL wins"
+        );
+        assert_eq!(effective_remote_url(None, true, None), None);
+    }
+
+    /// A self-signed pointer carrying its public key, as first use expects.
+    fn signed_pointer() -> (Vec<u8>, String) {
+        let key = ed25519_dalek::SigningKey::from_bytes(&[7u8; 32]);
+        let public_key = hex(&key.verifying_key().to_bytes());
+        let now = util::now_secs();
+        let mut pointer = remote::IndexPointer {
+            schema: remote::SCHEMA_VERSION,
+            key_id: settings::remote_key_id(&public_key).unwrap(),
+            public_key: public_key.clone(),
+            sequence: 1,
+            created: now,
+            expires: now + 3_600,
+            body_sha256: "00".repeat(32),
+            body_size: 1,
+            signature: String::new(),
+        };
+        pointer.sign(&key).unwrap();
+        let fingerprint = remote::publisher_fingerprint(&public_key).unwrap();
+        (serde_json::to_vec(&pointer).unwrap(), fingerprint)
+    }
+
+    #[test]
+    fn accepted_first_use_yields_the_32_hex_fingerprint() {
+        let (pointer, fingerprint) = signed_pointer();
+        let args = setup_args(&["--remote-url", "s3://bucket/prefix", "--trust-on-first-use"]);
+        let probe = FirstUseProbe {
+            pointer: Some(pointer),
+            interactive: true,
+            ci: false,
+            answer: true,
+        };
+        let resolved = with_first_use_probe(probe, || {
+            resolve_remote_pin(
+                &args,
+                Some("s3://bucket/prefix"),
+                &settings::Settings::default(),
+            )
+        })
+        .expect("an accepted first-use pin is returned for persistence");
+
+        assert_eq!(resolved, (None, Some(fingerprint.clone())));
+        let hex = fingerprint
+            .strip_prefix("ed25519:")
+            .expect("fingerprint prefix");
+        assert_eq!(hex.len(), 32);
+        assert!(
+            hex.bytes()
+                .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
+        );
+    }
+
+    #[test]
+    fn noninteractive_first_use_without_yes_is_refused() {
+        let (pointer, _) = signed_pointer();
+        let args = setup_args(&["--remote-url", "s3://bucket/prefix"]);
+        let probe = FirstUseProbe {
+            pointer: Some(pointer),
+            interactive: false,
+            ci: false,
+            answer: true,
+        };
+        let err = with_first_use_probe(probe, || {
+            resolve_remote_pin(
+                &args,
+                Some("s3://bucket/prefix"),
+                &settings::Settings::default(),
+            )
+        })
+        .expect_err("first use needs an explicit private-endpoint assertion");
+
+        // No pin is produced, so `cmd_setup` bails before `config::setup` writes.
+        assert!(format!("{err:#}").contains("trust-on-first-use"), "{err:#}");
+    }
+
+    #[test]
+    fn ci_first_use_never_prompts_or_accepts_supplied_input() {
+        let (pointer, _) = signed_pointer();
+        for (extra, expected) in [
+            (
+                vec!["--remote-url", "s3://bucket/prefix"],
+                "trust-on-first-use",
+            ),
+            (
+                vec!["--remote-url", "s3://bucket/prefix", "--trust-on-first-use"],
+                "CI",
+            ),
+        ] {
+            let args = setup_args(&extra);
+            let probe = FirstUseProbe {
+                pointer: Some(pointer.clone()),
+                interactive: true,
+                ci: true,
+                answer: true,
+            };
+            let err = with_first_use_probe(probe, || {
+                resolve_remote_pin(
+                    &args,
+                    Some("s3://bucket/prefix"),
+                    &settings::Settings::default(),
+                )
+            })
+            .expect_err("CI must not prompt for or accept first use");
+
+            assert!(format!("{err:#}").contains(expected), "{err:#}");
+        }
+    }
+
+    #[test]
+    fn anonymous_first_use_is_refused_before_any_fetch() {
+        let args = setup_args(&["--remote-url", "https://cache.example/root"]);
+        let err = resolve_remote_pin(
+            &args,
+            Some("https://cache.example/root"),
+            &settings::Settings::default(),
+        )
+        .expect_err("anonymous endpoints need a pre-pinned publisher");
+
+        assert!(
+            format!("{err:#}").contains("pre-pinned publisher"),
+            "{err:#}"
+        );
+    }
 }

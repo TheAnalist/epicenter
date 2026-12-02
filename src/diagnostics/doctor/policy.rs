@@ -13,7 +13,7 @@ use super::checks::check_store_generations;
 use super::{Check, Level, SEC_CONFIG, SEC_NIGHTLY, SEC_POLICY, SEC_PROFILE, SEC_SYSTEM, check};
 
 /// Effective Cargo profile values, as far as epicenter can read them.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, serde::Serialize)]
 pub struct ProfileValues {
     pub opt_level: String,
     pub debug: String,
@@ -37,7 +37,7 @@ impl Default for ProfileValues {
 }
 
 /// Everything `doctor --json` and the policy section report.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, serde::Serialize)]
 pub struct ProfileSummary {
     pub preset: String,
     pub effective_preset: String,
@@ -59,9 +59,24 @@ pub struct ProfileSummary {
     pub cargo_home_source: String,
     pub remote_tier: String,
     pub remote_tier_source: String,
+    /// Effective policy source (`environment` when any trust anchor came from
+    /// an env override).
+    pub remote_source: String,
     pub remote_enabled: bool,
     pub remote_url: Option<String>,
+    /// `full`, `fingerprint(s)`, or `first-use-unpinned`; `None` when no remote
+    /// is configured at all.
+    pub remote_pin_mode: Option<String>,
+    /// Normalized `ed25519:` + 32-hex pins, derived from the full key when the
+    /// pin is a full key.
+    pub remote_fingerprints: Vec<String>,
+    /// Display id derived from the pin; never a secret.
     pub remote_key_id: Option<String>,
+    pub remote_min_sequence: Option<u64>,
+    /// Last sequence recorded by a verified fetch, when the state is readable.
+    pub remote_last_sequence: Option<u64>,
+    pub remote_credential_source: Option<String>,
+    pub remote_credential_error: Option<String>,
     pub remote_transport: String,
     pub remote_region: Option<String>,
     pub remote_cache: String,
@@ -77,57 +92,9 @@ pub struct ProfileSummary {
 }
 
 impl ProfileSummary {
+    /// Flat JSON view; the field order and names are the public schema.
     pub fn to_json(&self) -> serde_json::Value {
-        serde_json::json!({
-            "preset": self.preset,
-            "effective_preset": self.effective_preset,
-            "preset_source": self.preset_source,
-            "linker": self.linker,
-            "linker_source": self.linker_source,
-            "link": self.link,
-            "link_source": self.link_source,
-            "active_linker": self.active_linker,
-            "wrapper": self.wrapper,
-            "memory_bytes": self.memory_bytes,
-            "memory_source": self.memory_source,
-            "cores": self.cores,
-            "jobs": self.jobs,
-            "jobs_source": self.jobs_source,
-            "job_cap": self.job_cap,
-            "global_config": self.global_config,
-            "cargo_home": self.cargo_home,
-            "cargo_home_source": self.cargo_home_source,
-            "remote_tier": self.remote_tier,
-            "remote_tier_source": self.remote_tier_source,
-            "remote_enabled": self.remote_enabled,
-            "remote_url": self.remote_url,
-            "remote_key_id": self.remote_key_id,
-            "remote_transport": self.remote_transport,
-            "remote_region": self.remote_region,
-            "remote_cache": self.remote_cache,
-            "remote_index": self.remote_index,
-            "remote_index_error": self.remote_index_error,
-            "store": self.store,
-            "project": self.project,
-            "dev": {
-                "opt_level": self.dev.opt_level,
-                "debug": self.dev.debug,
-                "lto": self.dev.lto,
-                "codegen_units": self.dev.codegen_units,
-                "split_debuginfo": self.dev.split_debuginfo,
-                "incremental": self.dev.incremental,
-            },
-            "release": {
-                "opt_level": self.release.opt_level,
-                "debug": self.release.debug,
-                "lto": self.release.lto,
-                "codegen_units": self.release.codegen_units,
-                "split_debuginfo": self.release.split_debuginfo,
-                "incremental": self.release.incremental,
-            },
-            "package_overrides": self.package_overrides,
-            "last_build": self.last_build,
-        })
+        serde_json::to_value(self).unwrap_or_default()
     }
 }
 
@@ -141,8 +108,25 @@ pub fn profile(settings: &Settings) -> Result<ProfileSummary> {
     let job_cap = settings::job_cap(cores, memory);
     let (jobs, jobs_source) = effective_jobs(cores, job_cap);
     let (link, link_source) = settings.link()?;
-    let (cargo_home, cargo_home_source) = settings.cargo_home()?;
+    let (cargo_home, cargo_home_source) = effective_cargo_home(settings)?;
     let remote = settings.remote()?;
+    let trust = remote_trust(&remote);
+    // A fingerprint-only pin has no full key to key the replay state file, so
+    // resolve the watermark by scanning the trusted local records instead.
+    let remote_status = if remote.publisher_key.is_some() {
+        Some(crate::remote::status(&remote))
+    } else if remote.publisher_key_fingerprint.is_some()
+        || !remote.publisher_key_fingerprints.is_empty()
+    {
+        Some(crate::remote::status_fingerprint(&remote))
+    } else {
+        None
+    };
+    let last_sequence = if remote.enabled {
+        resolved_last_sequence(remote_status.as_ref())
+    } else {
+        None
+    };
     let (active_linker, _) = active_linker();
     // Environment overrides win in Cargo; an empty RUSTC_WRAPPER disables a
     // configured wrapper, and the incremental warning must follow that.
@@ -164,19 +148,41 @@ pub fn profile(settings: &Settings) -> Result<ProfileSummary> {
         .and_then(profiles)
         .unwrap_or_else(|| (ProfileValues::default(), ProfileValues::default(), false));
     let remote_url = remote.redacted_url();
-    let (remote_index, remote_index_error) = if remote.enabled {
-        match crate::remote::status(&remote) {
-            Ok(status) => (status, None),
-            Err(err) => (
-                None,
-                Some(crate::util::safe_display(std::ffi::OsStr::new(&format!(
-                    "{err:#}"
-                )))),
-            ),
-        }
-    } else {
-        (None, None)
+    let (remote_index, remote_index_error) = match remote_status {
+        Some(Ok(status)) => (status, None),
+        Some(Err(err)) => (
+            None,
+            Some(crate::util::safe_display(std::ffi::OsStr::new(&format!(
+                "{err:#}"
+            )))),
+        ),
+        None => (None, None),
     };
+    // The credential source is a label, never a value; the error text is
+    // sanitized so a path with control bytes cannot break the report.
+    let (remote_credential_source, remote_credential_error) =
+        if remote.enabled && remote.transport == settings::RemoteTransport::S3 {
+            match crate::remote::Credentials::load() {
+                Ok(credentials) => (
+                    Some(
+                        match credentials.source() {
+                            crate::remote::CredentialSource::Environment => "environment",
+                            crate::remote::CredentialSource::Profile { .. } => "shared profile",
+                        }
+                        .to_string(),
+                    ),
+                    None,
+                ),
+                Err(err) => (
+                    None,
+                    Some(crate::util::safe_display(std::ffi::OsStr::new(&format!(
+                        "{err:#}"
+                    )))),
+                ),
+            }
+        } else {
+            (None, None)
+        };
 
     Ok(ProfileSummary {
         preset: preset.as_str().to_string(),
@@ -199,9 +205,16 @@ pub fn profile(settings: &Settings) -> Result<ProfileSummary> {
         cargo_home_source: cargo_home_source.as_str().to_string(),
         remote_tier: remote.tier.as_str().to_string(),
         remote_tier_source: remote.tier_source.as_str().to_string(),
+        remote_source: remote.source.as_str().to_string(),
         remote_enabled: remote.enabled,
         remote_url,
-        remote_key_id: remote.key_id,
+        remote_pin_mode: trust.mode.map(str::to_string),
+        remote_fingerprints: trust.fingerprints.clone(),
+        remote_key_id: trust.key_id.clone(),
+        remote_min_sequence: remote.min_sequence,
+        remote_last_sequence: last_sequence,
+        remote_credential_source,
+        remote_credential_error,
         remote_transport: remote.transport.as_str().to_string(),
         remote_region: remote.region,
         remote_cache: remote.cache.display().to_string(),
@@ -268,7 +281,7 @@ pub fn policy_checks(settings: &Settings) -> Result<(Vec<Check>, ProfileSummary)
             ));
         }
     }
-    let (cargo_home, cargo_home_source) = settings.cargo_home()?;
+    let (cargo_home, cargo_home_source) = effective_cargo_home(settings)?;
     checks.push(check(
         SEC_CONFIG,
         Level::Info,
@@ -396,14 +409,15 @@ pub fn policy_checks(settings: &Settings) -> Result<(Vec<Check>, ProfileSummary)
             Level::Info
         },
         format!(
-            "remote: {} ({}){}",
+            "remote: {} ({}) — {} · policy {}",
             profile.remote_tier,
             profile.remote_tier_source,
             if profile.remote_enabled {
-                " — enabled"
+                "enabled"
             } else {
-                " — disabled (no [remote] url)"
-            }
+                "disabled (no `[remote] url`)"
+            },
+            profile.remote_source
         ),
     ));
     if let Some(url) = &profile.remote_url {
@@ -413,16 +427,20 @@ pub fn policy_checks(settings: &Settings) -> Result<(Vec<Check>, ProfileSummary)
             format!("remote endpoint: {url}"),
         ));
     }
-    if let Some(key_id) = &profile.remote_key_id {
-        checks.push(check(
-            SEC_CONFIG,
-            Level::Pass,
-            format!(
-                "remote publisher: {key_id} (pinned; obtain it from CI/admin, never the bucket)"
-            ),
-        ));
+    if let Some(pin) = pin_check(
+        profile.remote_pin_mode.as_deref(),
+        &profile.remote_fingerprints,
+        profile.remote_key_id.as_deref(),
+        &profile.remote_source,
+    ) {
+        checks.push(pin);
     }
     if profile.remote_enabled {
+        checks.push(check(
+            SEC_CONFIG,
+            Level::Info,
+            sequence_line(profile.remote_min_sequence, profile.remote_last_sequence),
+        ));
         checks.push(check(
             SEC_CONFIG,
             Level::Info,
@@ -444,22 +462,22 @@ pub fn policy_checks(settings: &Settings) -> Result<(Vec<Check>, ProfileSummary)
             ));
         }
         if profile.remote_transport == "s3" {
-            match crate::remote::Credentials::load() {
-                Ok(credentials) => {
-                    let source = match credentials.source() {
-                        crate::remote::CredentialSource::Environment => "environment",
-                        crate::remote::CredentialSource::Profile { .. } => "shared profile",
-                    };
-                    checks.push(check(
-                        SEC_CONFIG,
-                        Level::Pass,
-                        format!("remote credentials: {source} (secrets redacted)"),
-                    ));
-                }
-                Err(err) => checks.push(check(
+            match &profile.remote_credential_source {
+                Some(source) => checks.push(check(
+                    SEC_CONFIG,
+                    Level::Pass,
+                    format!("remote credentials: {source} (secrets redacted)"),
+                )),
+                None => checks.push(check(
                     SEC_CONFIG,
                     Level::Warn,
-                    format!("remote credentials unavailable: {err:#}"),
+                    format!(
+                        "remote credentials unavailable: {}",
+                        profile
+                            .remote_credential_error
+                            .as_deref()
+                            .unwrap_or("no usable source")
+                    ),
                 )),
             }
             if let Ok(endpoint) = std::env::var("AWS_ENDPOINT_URL_S3") {
@@ -810,6 +828,141 @@ pub fn policy_checks(settings: &Settings) -> Result<(Vec<Check>, ProfileSummary)
     Ok((checks, profile))
 }
 
+const PIN_FULL: &str = "full";
+const PIN_FINGERPRINT: &str = "fingerprint(s)";
+const PIN_FIRST_USE: &str = "first-use-unpinned";
+
+/// Reader trust as the doctor reports it. A fingerprint pin cannot resolve the
+/// short key id offline: the id hashes the full public key, which only a
+/// verified pointer carries.
+struct RemoteTrust {
+    mode: Option<&'static str>,
+    fingerprints: Vec<String>,
+    key_id: Option<String>,
+}
+
+fn remote_trust(remote: &settings::RemotePolicy) -> RemoteTrust {
+    let fingerprints: Vec<String> = if !remote.publisher_key_fingerprints.is_empty() {
+        remote
+            .publisher_key_fingerprints
+            .iter()
+            .filter_map(|raw| crate::remote::normalize_publisher_fingerprint(raw).ok())
+            .collect()
+    } else if let Some(key) = remote.publisher_key.as_deref() {
+        crate::settings::remote_key_fingerprint(key)
+            .ok()
+            .into_iter()
+            .collect()
+    } else {
+        remote
+            .publisher_key_fingerprint
+            .iter()
+            .filter_map(|raw| crate::remote::normalize_publisher_fingerprint(raw).ok())
+            .collect()
+    };
+    let mode = if remote.publisher_key.is_some() {
+        Some(PIN_FULL)
+    } else if !fingerprints.is_empty() {
+        Some(PIN_FINGERPRINT)
+    } else if remote.url.is_some() {
+        Some(PIN_FIRST_USE)
+    } else {
+        None
+    };
+    RemoteTrust {
+        mode,
+        fingerprints,
+        key_id: remote.key_id.clone(),
+    }
+}
+
+fn pin_check(
+    mode: Option<&str>,
+    fingerprints: &[String],
+    key_id: Option<&str>,
+    source: &str,
+) -> Option<Check> {
+    let mode = mode?;
+    if mode == PIN_FIRST_USE {
+        return Some(check(
+            SEC_CONFIG,
+            Level::Info,
+            "remote publisher: unpinned (first use) — `exec` skips the remote until `setup` pins a publisher",
+        ));
+    }
+    let label = if mode == PIN_FULL {
+        "full key"
+    } else {
+        "fingerprint(s)"
+    };
+    let key_id = match key_id {
+        Some(id) => format!(" · key id {id}"),
+        None => " · key id unresolved until a verified pointer".to_string(),
+    };
+    Some(check(
+        SEC_CONFIG,
+        Level::Pass,
+        format!(
+            "remote publisher: {label} pinned — {}{key_id} ({source})",
+            fingerprints.join(", ")
+        ),
+    ))
+}
+
+fn sequence_line(floor: Option<u64>, last: Option<u64>) -> String {
+    let floor = floor
+        .map(|value| value.to_string())
+        .unwrap_or_else(|| "none".to_string());
+    match last {
+        Some(last) => format!("remote sequence: floor {floor} · last accepted {last}"),
+        None => format!("remote sequence: floor {floor} · last accepted unavailable offline"),
+    }
+}
+
+/// Last accepted sequence resolved from a local status lookup. `None` means no
+/// readable state, not a failed lookup with an older watermark.
+fn resolved_last_sequence(
+    status: Option<&Result<Option<crate::remote::IndexStatus>>>,
+) -> Option<u64> {
+    status?
+        .as_ref()
+        .ok()?
+        .as_ref()
+        .map(|status| status.sequence)
+}
+
+fn effective_cargo_home(policy: &Settings) -> Result<(PathBuf, settings::Source)> {
+    let (path, configured) = policy.cargo_home()?;
+    Ok((
+        absolute_path(path),
+        cargo_home_source(configured, cargo_home_from_env()),
+    ))
+}
+
+/// The ambient home comes from the shell `CARGO_HOME` when the policy has no
+/// global value; the doctor reports that as `Source::Env`.
+fn cargo_home_source(configured: settings::Source, env_set: bool) -> settings::Source {
+    if configured == settings::Source::Auto && env_set {
+        settings::Source::Env
+    } else {
+        configured
+    }
+}
+
+fn cargo_home_from_env() -> bool {
+    std::env::var_os("CARGO_HOME").is_some_and(|value| !value.is_empty())
+}
+
+fn absolute_path(path: PathBuf) -> PathBuf {
+    if path.is_absolute() {
+        path
+    } else {
+        std::env::current_dir()
+            .map(|cwd| cwd.join(&path))
+            .unwrap_or(path)
+    }
+}
+
 fn read_last_build() -> Option<String> {
     let state = crate::paths::state_dir().ok()?.join("last-build.json");
     let path = if state.is_file() {
@@ -1036,6 +1189,181 @@ fn nightly_available() -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::settings;
+    use std::path::PathBuf;
+
+    fn public_key() -> String {
+        ed25519_dalek::SigningKey::from_bytes(&[7; 32])
+            .verifying_key()
+            .to_bytes()
+            .iter()
+            .map(|byte| format!("{byte:02x}"))
+            .collect()
+    }
+
+    fn remote_policy(
+        url: Option<&str>,
+        key: Option<&str>,
+        fingerprint: Option<&str>,
+        fingerprints: &[&str],
+        min_sequence: Option<u64>,
+        source: settings::Source,
+    ) -> settings::RemotePolicy {
+        settings::RemotePolicy {
+            tier: settings::RemoteTier::Libraries,
+            tier_source: settings::Source::Auto,
+            source,
+            enabled: url.is_some()
+                && (key.is_some() || fingerprint.is_some() || !fingerprints.is_empty()),
+            url: url.map(str::to_string),
+            publisher_key: key.map(str::to_string),
+            publisher_key_fingerprint: fingerprint.map(str::to_string),
+            publisher_key_fingerprints: fingerprints
+                .iter()
+                .map(|value| value.to_string())
+                .collect(),
+            min_sequence,
+            key_id: key.and_then(|key| settings::remote_key_id(key).ok()),
+            cache: PathBuf::new(),
+            transport: settings::RemoteTransport::AnonymousHttps,
+            region: None,
+        }
+    }
+
+    #[test]
+    fn full_key_pin_derives_the_normalized_fingerprint() {
+        let key = public_key();
+        let policy = remote_policy(
+            Some("s3://bucket/prefix"),
+            Some(&key),
+            None,
+            &[],
+            None,
+            settings::Source::Global,
+        );
+        let trust = remote_trust(&policy);
+        assert_eq!(trust.mode, Some(PIN_FULL));
+        assert_eq!(
+            trust.fingerprints,
+            vec![settings::remote_key_fingerprint(&key).unwrap()]
+        );
+        assert_eq!(trust.key_id, Some(settings::remote_key_id(&key).unwrap()));
+    }
+
+    #[test]
+    fn fingerprint_pin_normalizes_and_leaves_the_key_id_unresolved() {
+        let fingerprint = "00112233445566778899aabbccddeeff";
+        let policy = remote_policy(
+            Some("s3://bucket/prefix"),
+            None,
+            Some(fingerprint),
+            &[],
+            None,
+            settings::Source::Env,
+        );
+        let trust = remote_trust(&policy);
+        assert_eq!(trust.mode, Some(PIN_FINGERPRINT));
+        assert_eq!(trust.fingerprints, vec![format!("ed25519:{fingerprint}")]);
+        assert_eq!(trust.key_id, None, "a fingerprint cannot name the full key");
+        let message = pin_check(
+            trust.mode,
+            &trust.fingerprints,
+            trust.key_id.as_deref(),
+            "environment",
+        )
+        .unwrap()
+        .message;
+        assert!(message.contains("unresolved"), "{message}");
+        assert!(!message.contains("key id ed25519:"), "{message}");
+    }
+
+    #[test]
+    fn no_pin_reports_first_use_without_a_fingerprint() {
+        let policy = remote_policy(
+            Some("https://example.test/cache"),
+            None,
+            None,
+            &[],
+            None,
+            settings::Source::Global,
+        );
+        let trust = remote_trust(&policy);
+        assert_eq!(trust.mode, Some(PIN_FIRST_USE));
+        assert!(trust.fingerprints.is_empty());
+        let message = pin_check(
+            trust.mode,
+            &trust.fingerprints,
+            trust.key_id.as_deref(),
+            "global epicenter.toml",
+        )
+        .unwrap()
+        .message;
+        assert!(message.contains("unpinned"), "{message}");
+        assert!(!message.contains("ed25519:"), "{message}");
+        assert!(pin_check(None, &[], None, "auto").is_none());
+    }
+
+    #[test]
+    fn sequence_floor_and_missing_last_sequence_are_reported() {
+        assert_eq!(
+            sequence_line(Some(42), Some(43)),
+            "remote sequence: floor 42 · last accepted 43"
+        );
+        let unknown = sequence_line(None, None);
+        assert!(unknown.contains("floor none"), "{unknown}");
+        assert!(unknown.contains("unavailable"), "{unknown}");
+    }
+
+    fn status(sequence: u64) -> crate::remote::IndexStatus {
+        crate::remote::IndexStatus {
+            endpoint: "https://cache.example/root".to_string(),
+            key_id: "ed25519:0011223344556677".to_string(),
+            sequence,
+            body_sha256: "00".repeat(32),
+            expires: 1,
+            fetched_at: 1,
+            publisher: crate::remote::PublisherMetadata {
+                tool: "test".to_string(),
+                source_commit: "00".repeat(20),
+                built_at: 1,
+                ci_job: "ci/test".to_string(),
+                notes: String::new(),
+            },
+            mismatches: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn fingerprint_status_reports_the_resolved_sequence() {
+        // A fingerprint-only pin now resolves its watermark through status.
+        let resolved = Some(Ok(Some(status(12))));
+        assert_eq!(resolved_last_sequence(resolved.as_ref()), Some(12));
+        // No local state stays unavailable rather than inventing a sequence.
+        assert_eq!(resolved_last_sequence(Some(&Ok(None))), None);
+        assert_eq!(
+            resolved_last_sequence(Some(&Err(anyhow::anyhow!("unreadable")))),
+            None
+        );
+        assert_eq!(resolved_last_sequence(None), None);
+    }
+
+    #[test]
+    fn cargo_home_source_reports_the_shell_environment() {
+        assert_eq!(
+            cargo_home_source(settings::Source::Auto, true),
+            settings::Source::Env
+        );
+        assert_eq!(
+            cargo_home_source(settings::Source::Auto, false),
+            settings::Source::Auto
+        );
+        assert_eq!(
+            cargo_home_source(settings::Source::Global, true),
+            settings::Source::Global
+        );
+        assert_eq!(settings::Source::Env.as_str(), "environment");
+        assert!(absolute_path(PathBuf::from("relative/cargo")).is_absolute());
+    }
 
     #[test]
     fn jobs_accepts_default_and_relative_values() {
